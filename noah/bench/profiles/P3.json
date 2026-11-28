@@ -1,0 +1,25 @@
+{
+  "id": "P3",
+  "name": "remote-wifi-bad",
+  "seed": 1003,
+  "models": "same Wi-Fi with AWDL on (measured 2026-11-27: about 1 in 5 pings at 50-110 ms; 3.4% frames lost)",
+  "rtt_ms": 35,
+  "spikes": {
+    "window_ms": 100,
+    "prob": 0.2,
+    "min_ms": 50,
+    "max_ms": 110,
+    "direction": "down"
+  },
+  "ge": {
+    "bad_loss_pct": 80,
+    "good_loss_pct": 0,
+    "mean_bad_ms": 80,
+    "min_bad_ms": 10,
+    "max_bad_ms": 300,
+    "mean_good_ms": 2053
+  },
+  "cap_down_mbps": 30,
+  "cap_up_mbps": 30,
+  "queue_ms": 100
+}

@@ -1,0 +1,33 @@
+{
+  "id": "P4",
+  "name": "capacity-drop",
+  "seed": 1004,
+  "models": "someone else starts using the Wi-Fi, bufferbloat",
+  "rtt_ms": 30,
+  "jitter": {
+    "dist": "normal",
+    "sigma_ms": 2,
+    "direction": "down"
+  },
+  "loss_random_pct": 0.1,
+  "cap_down_mbps": 60,
+  "cap_up_mbps": 60,
+  "queue_ms": 150,
+  "capacity_schedule": {
+    "direction": "down",
+    "steps": [
+      [
+        0,
+        60
+      ],
+      [
+        30,
+        12
+      ],
+      [
+        50,
+        60
+      ]
+    ]
+  }
+}

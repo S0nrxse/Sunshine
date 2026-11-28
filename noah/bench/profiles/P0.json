@@ -1,0 +1,7 @@
+{
+  "id": "P0",
+  "name": "lan-clean",
+  "seed": 1000,
+  "models": "ceiling, regression guard",
+  "rtt_ms": 0
+}

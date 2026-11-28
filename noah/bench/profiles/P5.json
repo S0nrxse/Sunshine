@@ -1,0 +1,30 @@
+{
+  "id": "P5",
+  "name": "capacity-wobble",
+  "seed": 1005,
+  "models": "contended link",
+  "rtt_ms": 30,
+  "jitter": {
+    "dist": "normal",
+    "sigma_ms": 2,
+    "direction": "down"
+  },
+  "loss_random_pct": 0.1,
+  "cap_down_mbps": 60,
+  "cap_up_mbps": 60,
+  "queue_ms": 100,
+  "capacity_schedule": {
+    "direction": "down",
+    "repeat_s": 20,
+    "steps": [
+      [
+        0,
+        40
+      ],
+      [
+        10,
+        10
+      ]
+    ]
+  }
+}

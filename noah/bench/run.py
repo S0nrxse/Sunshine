@@ -1,0 +1,451 @@
+#!/usr/bin/env python3
+"""Sunshine-NOAH bench runner. Runs on NOAH and drives the gaming PC (Windows + WSL).
+
+    run.py sync                      copy noah/bench to WSL, build the client, upload PC scripts
+    run.py check                     PC power, console user, locks, quiet sample, pairing
+    run.py pair                      pair the bench client (PIN entered through Sunshine's web API)
+    run.py run --arms stock[,ID] --profiles P0,...,P5 --reps 3 [--functional]
+    run.py analyze SESSION_DIR       recompute summaries and the report
+    run.py cleanup                   emergency restore (app entry, apps.json, qdiscs, lock)
+
+See noah/bench/README.md. Credentials stay in ~/.config/dafleet/sunshine-gamingpc.json on NOAH
+and are never printed.
+"""
+import argparse
+import base64
+import json
+import os
+import shutil
+import ssl
+import subprocess
+import sys
+import time
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE / "lib"))
+import analyze  # noqa: E402
+import remote  # noqa: E402
+
+REPO = HERE.parent.parent
+CREDS = Path.home() / ".config/dafleet/sunshine-gamingpc.json"
+LOCAL_RESULTS = Path.home() / ".local/share/noah-bench/results"
+WSL_HOME = "/home/peyton"
+WSL_BENCH = f"{WSL_HOME}/sunshine-noah-bench"
+WSL_RESULTS = f"{WSL_HOME}/bench-results"
+WSL_KEYS = f"{WSL_HOME}/.local/share/noah-bench/keys"
+CLIENT = f"{WSL_BENCH}/client/build/noah-bench-client"
+WIN = remote.WIN_BENCH
+SAMPLER = WIN + r"\host\sampler.ps1"
+SWITCH = r"D:\sunshine-noah\bin\switch.ps1"
+APPS_JSON = r"C:\Program Files\Sunshine\config\apps.json"
+SUNSHINE_LOG = r"C:\Program Files\Sunshine\config\sunshine.log"
+CLIP = WIN + r"\workload\noah-bench-workload.mkv"
+CLIP_SHA256 = "45a034d2a980aa73dbccff29185935b13594750e770dfa42ff0e36e405d6a154"
+MPV = WIN + r"\tools\mpv\mpv.exe"
+APP_NAME = "NOAH Bench"
+WARMUP_S = 10
+QUIET_LIMIT = 5.0
+
+
+def log(msg):
+    print(time.strftime("%H:%M:%S ") + msg, flush=True)
+
+
+# ----------------------------------------------------------------------------- Sunshine API
+
+def api(method, path, body=None, timeout=15):
+    c = json.loads(CREDS.read_text())
+    auth = base64.b64encode(f"{c['username']}:{c['password']}".encode()).decode()
+    req = urllib.request.Request(c["url"].rstrip("/") + path, method=method,
+                                 data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"Authorization": "Basic " + auth, "Content-Type": "application/json"})
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE  # Sunshine's self-signed LAN certificate
+    with urllib.request.urlopen(req, context=ctx, timeout=timeout) as r:
+        return json.loads(r.read() or b"{}")
+
+
+# ----------------------------------------------------------------------------- WSL helpers
+
+def client_cmd(args):
+    return f"sudo ip netns exec bench-c runuser -u peyton -- {CLIENT} --keydir {WSL_KEYS} {args}"
+
+
+def net_up():
+    remote.wsl(f"sudo {WSL_BENCH}/netns/bench-net.sh up >/dev/null")
+
+
+def cmd_sync(a):
+    subprocess.run(["rsync", "-a", "--delete", "--exclude", "client/third_party", "--exclude", "client/build",
+                    "--exclude", "results", "--exclude", "__pycache__", f"{HERE}/", f"gamingpc-wsl:{WSL_BENCH}/"],
+                   check=True)
+    log("synced to WSL; building client")
+    print(remote.wsl(f"cd {WSL_BENCH}/client && ./deps.sh && cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo"
+                     f" >/dev/null && cmake --build build -j8 2>&1 | tail -1", timeout=900))
+    for f in ("sampler.ps1", "lock-keeper.ps1"):
+        remote.upload(HERE / "host" / f, WIN + "\\host\\" + f)
+    log("uploaded host scripts")
+
+
+# ----------------------------------------------------------------------------- checks
+
+def pc_status():
+    out = subprocess.run(["gamingpc", "status"], capture_output=True, text=True, timeout=60).stdout
+    st = {}
+    for line in out.splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            st[k.strip()] = v.strip()
+    return st
+
+
+def quiet_sample(seconds=10):
+    out = remote.ps_file(SAMPLER, ["-Seconds", str(seconds), "-Mode", "quiet"], timeout=seconds + 60)
+    line = [l for l in out.splitlines() if l.startswith("quiet,")][-1]
+    _, avg, mx, ws, top = (line.split(",", 4) + [""])[:5]
+    return {"avg": float(avg), "max": float(mx), "sunshine_ws": float(ws), "top": top}
+
+
+def cmd_check(a):
+    st = pc_status()
+    log(f"PC: windows_ssh={st.get('windows_ssh')} console_user={st.get('console_user')!r} "
+        f"streaming={st.get('sunshine_streaming')} busy={st.get('busy')}")
+    for name in ("service", "cpu-heavy"):
+        o = remote.lock_owner(name)
+        log(f"lock {name}: " + ("free" if o is None else o.replace("\n", " | ")))
+    q = quiet_sample(10)
+    log(f"background CPU {q['avg']:.2f}% (max {q['max']:.2f}), idle Sunshine WS {q['sunshine_ws'] / 2**20:.1f} MB;"
+        f" top: {q['top']}")
+    net_up()
+    log("bench client app list (paired?):")
+    print(remote.wsl(client_cmd("--list"), check=False, timeout=60))
+
+
+def cmd_pair(a):
+    token = remote.lock_acquire("service", "bench: pair the bench client")
+    if not token:
+        sys.exit("service lock is held: " + str(remote.lock_owner("service")))
+    try:
+        net_up()
+        p = remote.wsl_popen(client_cmd("--pair"), stdout=subprocess.PIPE)
+        pin = None
+        for line in p.stdout:
+            line = line.strip()
+            if line == "ALREADY_PAIRED":
+                log("already paired")
+                break
+            if line.startswith("PIN "):
+                pin = line[4:]
+                break
+        if pin:
+            pid = None
+            for _ in range(40):
+                pend = api("GET", "/api/pin").get("pairings", [])
+                cand = [x for x in pend if x.get("name") == "roth"]
+                if cand:
+                    pid = cand[-1]["id"]
+                    break
+                time.sleep(0.5)
+            if not pid:
+                p.kill()
+                sys.exit("no pending pairing request appeared in Sunshine")
+            res = api("POST", "/api/pin", {"pairing_id": pid, "pin": pin, "name": "noah-bench"})
+            log(f"PIN submitted: status={res.get('status')}")
+        rest = p.communicate(timeout=60)
+        log("client: " + " ".join(rest[0].split()))
+    finally:
+        log("service lock: " + remote.lock_release("service", token))
+
+
+# ----------------------------------------------------------------------------- apps.json
+
+def mpv_cmd():
+    args = ["--fs", "--fs-screen=0", "--screen=0", "--ontop", "--no-border", "--no-osc", "--osd-level=0",
+            "--no-input-default-bindings", "--input-vo-keyboard=no", "--cursor-autohide=always", "--loop-file=inf",
+            "--no-audio", "--hwdec=auto-safe", "--force-window=immediate", "--title=noah-bench",
+            rf"--log-file={WIN}\logs\mpv.log"]
+    return f'"{MPV}" ' + " ".join(args) + f' "{CLIP}"'
+
+
+def apps_install(stamp):
+    backup = WIN + rf"\backup\apps.json.{stamp}"
+    remote.ps(f"New-Item -ItemType Directory -Force '{WIN}\\backup','{WIN}\\logs' | Out-Null; "
+              f"Copy-Item -LiteralPath '{APPS_JSON}' -Destination '{backup}'; "
+              f"$h=(Get-FileHash -Algorithm SHA256 '{CLIP}').Hash.ToLower(); "
+              f"if ($h -ne '{CLIP_SHA256}') {{ throw 'workload clip hash mismatch' }}", timeout=120)
+    apps = api("GET", "/api/apps").get("apps", [])
+    if any(x.get("name") == APP_NAME for x in apps):
+        log(f"'{APP_NAME}' already present")
+        return backup
+    body = {"index": -1, "name": APP_NAME, "cmd": mpv_cmd(), "output": "", "working-dir": WIN + r"\workload",
+            "prep-cmd": [], "detached": [], "exclude-global-prep-cmd": False, "elevated": False,
+            "auto-detach": True, "wait-all": True, "exit-timeout": 5, "image-path": ""}
+    api("POST", "/api/apps", body)
+    log(f"added '{APP_NAME}' to apps.json (backup {backup})")
+    return backup
+
+
+def apps_restore(backup):
+    apps = api("GET", "/api/apps").get("apps", [])
+    for i, x in enumerate(apps):
+        if x.get("name") == APP_NAME:
+            api("DELETE", f"/api/apps/{i}")
+            break
+    # The API rewrites the file (sorted, reformatted); put the original bytes back.
+    remote.ps(f"Copy-Item -LiteralPath '{backup}' -Destination '{APPS_JSON}' -Force; "
+              f"if ((Get-FileHash '{backup}').Hash -ne (Get-FileHash '{APPS_JSON}').Hash) {{ throw 'restore failed' }}")
+    names = [x.get("name") for x in api("GET", "/api/apps").get("apps", [])]
+    log(f"apps.json restored from {backup}; apps now: {names}")
+
+
+# ----------------------------------------------------------------------------- arms
+
+def arm_identity():
+    out = remote.ps(r"""
+$p = Get-CimInstance Win32_Process -Filter "Name='sunshine.exe'" | Select -First 1
+if (-not $p) { 'none'; exit 0 }
+$v = (Get-Item $p.ExecutablePath).VersionInfo.FileVersion
+$h = (Get-FileHash -Algorithm SHA256 $p.ExecutablePath).Hash.ToLower().Substring(0,12)
+"$($p.ExecutablePath)|$v|$h"
+""").strip()
+    return out
+
+
+def switch_arm(arm):
+    if arm == "stock" and not remote.ps(f"Test-Path '{SWITCH}'").strip() == "True":
+        log("no switch.ps1 installed; stock is the running service")
+        return
+    out = remote.ps_file(SWITCH, [arm, "-Agent", "bench", "-NoLock"], timeout=600)
+    log(f"switch {arm}: " + " ".join(out.split())[-300:])
+
+
+# ----------------------------------------------------------------------------- one run
+
+def win_utc_offset_min():
+    return int(remote.ps("[int][TimeZoneInfo]::Local.GetUtcOffset((Get-Date)).TotalMinutes").strip())
+
+
+def sunshine_log_size():
+    return int(remote.ps(f"(Get-Item -LiteralPath '{SUNSHINE_LOG}').Length").strip())
+
+
+def sunshine_log_since(offset):
+    script = (f"$fs=[IO.File]::Open('{SUNSHINE_LOG}','Open','Read','ReadWrite'); "
+              f"$o={offset}; if ($fs.Length -lt $o) {{ $o=0 }}; $null=$fs.Seek($o,'Begin'); "
+              f"$sr=New-Object IO.StreamReader($fs); $sr.ReadToEnd(); $sr.Close()")
+    return remote.ps(script, timeout=60, check=False)
+
+
+def run_one(sess, arm, prof_id, bitrate, rep, a, run_idx):
+    profile = json.loads((HERE / "profiles" / f"{prof_id}.json").read_text())
+    name = f"{run_idx:03d}-{prof_id}-{bitrate // 1000}M-{arm}-r{rep}"
+    local = sess["local"] / name
+    local.mkdir(parents=True)
+    wsl_dir = f"{sess['wsl']}/{name}"
+    remote.wsl(f"mkdir -p {wsl_dir}")
+    meta = {"run": name, "arm": arm, "profile": prof_id, "bitrate_kbps": bitrate, "rep": rep,
+            "seconds": a.seconds, "warmup_s": WARMUP_S, "quiet_limit_pct": QUIET_LIMIT,
+            "win_utc_offset_min": sess["tz"], "arm_identity": sess["arm_identity"].get(arm),
+            "functional": a.functional}
+    # quiet host
+    if not a.functional:
+        wait_cpu_heavy_free()
+    q = quiet_sample(10)
+    for attempt in range(6):
+        if a.functional or q["avg"] <= QUIET_LIMIT:
+            break
+        log(f"background CPU {q['avg']:.1f}% > {QUIET_LIMIT}% ({q['top']}); waiting 30 s")
+        time.sleep(30)
+        q = quiet_sample(10)
+    meta["quiet"] = q
+    log(f"run {name}: background CPU {q['avg']:.2f}%")
+    off = sunshine_log_size()
+    host_f = open(local / "host.csv", "w")
+    sampler = remote.ps_popen(f"& '{SAMPLER}' -Seconds {a.seconds + 40}", stdout=host_f)
+    # The impairment controller waits for the client's stream_start file.
+    imp = remote.wsl_popen(f"sudo python3 -I {WSL_BENCH}/netns/impair.py run {WSL_BENCH}/profiles/{prof_id}.json "
+                           f"--t0-file {wsl_dir}/stream_start --duration {a.seconds + 5} --log {wsl_dir}/impair.csv "
+                           f"--wait 90", stdout=subprocess.PIPE)
+    time.sleep(2)
+    t_start = time.time()
+    cl = subprocess.run(remote.WSL_SSH + [client_cmd(
+        f"--app '{APP_NAME if not a.app else a.app}' --out {wsl_dir} --seconds {a.seconds} --bitrate {bitrate} "
+        f"--width 1920 --height 1080 --fps 60 --iface bc0")], capture_output=True, text=True,
+        timeout=a.seconds + 180, stdin=subprocess.DEVNULL)
+    (local / "client.stderr").write_text(cl.stderr)
+    log(f"client rc={cl.returncode}: {cl.stderr.strip().splitlines()[-1] if cl.stderr.strip() else ''}")
+    try:
+        imp_out = imp.communicate(timeout=a.seconds + 120)
+        (local / "impair.stderr").write_text(imp_out[1] or "")
+    except subprocess.TimeoutExpired:
+        imp.kill()
+        remote.wsl("sudo pkill -f '[i]mpair.py run'; sudo python3 -I " + WSL_BENCH + "/netns/impair.py clear",
+                   check=False)
+    # stop the sampler once the run is over
+    try:
+        sampler.wait(timeout=max(5, a.seconds + 45 - (time.time() - t_start)))
+    except subprocess.TimeoutExpired:
+        sampler.kill()
+    host_f.close()
+    (local / "sunshine.log").write_text(sunshine_log_since(off))
+    subprocess.run(["rsync", "-rt", f"gamingpc-wsl:{wsl_dir}/", f"{local}/"], check=False)
+    (local / "meta.json").write_text(json.dumps(meta, indent=1))
+    summary = analyze.run_summary(local, profile, meta) if (local / "client.json").exists() else {
+        "run": name, "arm": arm, "profile": prof_id, "bitrate_kbps": bitrate, "rep": rep, "valid": False,
+        "notes": [f"client failed rc={cl.returncode}"]}
+    (local / "summary.json").write_text(json.dumps(summary, indent=1))
+    subprocess.run(["rsync", "-rt", f"{local}/", f"gamingpc-wsl:{wsl_dir}/"], check=False)
+    keys = ("delivered_fps", "unrecoverable_loss_pct", "stall_ms_per_min", "wire_rx_mbps", "excess_rtt_p95_ms",
+            "sunshine_cpu_avg_pct")
+    log(f"  {name}: valid={summary.get('valid')} " + " ".join(f"{k}={summary.get(k)}" for k in keys)
+        + (f" notes={summary['notes']}" if summary.get("notes") else ""))
+    return summary
+
+
+def wait_cpu_heavy_free(max_wait_s=6 * 3600):
+    t0 = time.time()
+    announced = False
+    while True:
+        o = remote.lock_owner("cpu-heavy")
+        if o is None:
+            return
+        if not announced:
+            log("cpu-heavy lock held (" + o.replace("\n", " | ") + "); measured runs wait")
+            announced = True
+        if time.time() - t0 > max_wait_s:
+            raise SystemExit("cpu-heavy lock still held after waiting")
+        time.sleep(60)
+
+
+# ----------------------------------------------------------------------------- session
+
+def cmd_run(a):
+    arms = a.arms.split(",")
+    profiles = a.profiles.split(",")
+    configs = []
+    for p in profiles:
+        rates = [20000] + ([40000] if p in ("P0", "P1") and not a.no_40 else [])
+        if a.bitrate:
+            rates = [a.bitrate]
+        configs += [(p, br) for br in rates]
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    session = f"{stamp}-{'functional' if a.functional else 'measured'}"
+    sess = {"local": LOCAL_RESULTS / session, "wsl": f"{WSL_RESULTS}/{session}", "arm_identity": {}}
+    sess["local"].mkdir(parents=True)
+    n_runs = len(configs) * a.reps * len(arms)
+    log(f"session {session}: {n_runs} runs ({len(configs)} configs x {a.reps} reps x {len(arms)} arms)")
+    est_h = n_runs * (a.seconds + 60) / 3600 + 0.5
+    subprocess.run(["mb", "hold", f"{max(2, int(est_h + 1.5))}h"], check=False)
+    st = pc_status()
+    if st.get("console_user") in ("", None) and not a.app:
+        log("WARNING: no user is logged in at the PC console; Sunshine cannot launch the workload app "
+            "(src/platform/windows/misc.cpp refuses to launch without a user token)")
+    if not a.functional:
+        wait_cpu_heavy_free()
+    token = remote.lock_acquire("service", f"bench session {session}")
+    if not token:
+        sys.exit("service lock is held: " + str(remote.lock_owner("service")))
+    backup = None
+    summaries = []
+    current_arm = None
+    try:
+        sess["tz"] = win_utc_offset_min()
+        net_up()
+        if not a.app:
+            backup = apps_install(stamp)
+        run_idx = 0
+        for prof, br in configs:
+            for rep in range(1, a.reps + 1):
+                for arm in arms:
+                    run_idx += 1
+                    remote.lock_heartbeat("service", token)
+                    if arm != current_arm:
+                        switch_arm(arm)
+                        current_arm = arm
+                        sess["arm_identity"].setdefault(arm, arm_identity())
+                    for attempt in range(1 + a.retries):
+                        s = run_one(sess, arm, prof, br, rep, a, run_idx)
+                        if s.get("valid") or a.functional:
+                            break
+                        log(f"run invalid ({s.get('notes')}); retry {attempt + 1}/{a.retries}")
+                        run_idx += 1
+                    summaries.append(s)
+                    time.sleep(3)
+    finally:
+        try:
+            remote.wsl(f"sudo python3 -I {WSL_BENCH}/netns/impair.py clear", check=False)
+            remote.wsl(client_cmd("--quit"), check=False, timeout=60)
+            if backup:
+                apps_restore(backup)
+            if current_arm not in (None, "stock"):
+                switch_arm("stock")
+            log(f"stock identity: {arm_identity()}")
+        finally:
+            log("service lock: " + remote.lock_release("service", token))
+    meta = {"session": session, "date": datetime.now().isoformat(timespec="seconds"), "arms": arms,
+            "arm_identity": sess["arm_identity"], "profiles": profiles, "reps": a.reps, "seconds": a.seconds,
+            "warmup_s": WARMUP_S, "stream": "1920x1080 60 fps HEVC, packet size 1392 requested (host cap 1256)",
+            "workload": f"noah-bench-workload.mkv sha256 {CLIP_SHA256[:16]}…" if not a.app else f"app {a.app}",
+            "functional": a.functional}
+    (sess["local"] / "session.json").write_text(json.dumps(meta, indent=1))
+    print(analyze.report(sess["local"], summaries, meta, arms))
+    subprocess.run(["rsync", "-rt", f"{sess['local']}/", f"gamingpc-wsl:{sess['wsl']}/"], check=False)
+    log(f"raw data: NOAH {sess['local']}, WSL {sess['wsl']}")
+
+
+def cmd_analyze(a):
+    d = Path(a.session)
+    meta = json.loads((d / "session.json").read_text())
+    summaries = []
+    for run in sorted(p for p in d.iterdir() if p.is_dir()):
+        m = json.loads((run / "meta.json").read_text())
+        prof = json.loads((HERE / "profiles" / f"{m['profile']}.json").read_text())
+        s = analyze.run_summary(run, prof, m) if (run / "client.json").exists() else json.loads(
+            (run / "summary.json").read_text())
+        (run / "summary.json").write_text(json.dumps(s, indent=1))
+        summaries.append(s)
+    print(analyze.report(d, summaries, meta, meta["arms"]))
+
+
+def cmd_cleanup(a):
+    remote.wsl(f"sudo python3 -I {WSL_BENCH}/netns/impair.py clear", check=False)
+    remote.wsl("sudo pkill -f '[n]oah-bench-client'", check=False)
+    if a.backup:
+        apps_restore(a.backup)
+    if a.down:
+        remote.wsl(f"sudo {WSL_BENCH}/netns/bench-net.sh down", check=False)
+    log("service lock: " + str(remote.lock_owner("service")))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("sync")
+    sub.add_parser("check")
+    sub.add_parser("pair")
+    s = sub.add_parser("run")
+    s.add_argument("--arms", default="stock")
+    s.add_argument("--profiles", default="P0,P1,P2,P3,P4,P5")
+    s.add_argument("--reps", type=int, default=3)
+    s.add_argument("--seconds", type=int, default=90)
+    s.add_argument("--bitrate", type=int, help="override: only this bitrate (kbps) for every profile")
+    s.add_argument("--no-40", action="store_true", help="skip the extra 40 Mbps runs of P0 and P1")
+    s.add_argument("--retries", type=int, default=1, help="extra attempts for an invalid run")
+    s.add_argument("--functional", action="store_true", help="unmeasured: ignore cpu-heavy and quiet checks")
+    s.add_argument("--app", help="stream this existing app instead of installing the workload app")
+    s = sub.add_parser("analyze")
+    s.add_argument("session")
+    s = sub.add_parser("cleanup")
+    s.add_argument("--backup", help=r"apps.json backup to restore (D:\sunshine-noah\bench\backup\...)")
+    s.add_argument("--down", action="store_true", help="also remove the bench namespaces and relays")
+    a = p.parse_args()
+    {"sync": cmd_sync, "check": cmd_check, "pair": cmd_pair, "run": cmd_run, "analyze": cmd_analyze,
+     "cleanup": cmd_cleanup}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

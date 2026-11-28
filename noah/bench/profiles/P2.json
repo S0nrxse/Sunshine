@@ -1,0 +1,28 @@
+{
+  "id": "P2",
+  "name": "remote-wifi",
+  "seed": 1002,
+  "models": "Mac on weak remote Wi-Fi, AWDL guard on (measured 2026-11-28: 4.5/6.8/15.5 ms, sd 2.1)",
+  "rtt_ms": 35,
+  "jitter": {
+    "dist": "mix",
+    "dist_name": "noah-p2-jitter",
+    "sigma_ms": 3,
+    "spike_frac": 0.02,
+    "spike_min_ms": 10,
+    "spike_max_ms": 15,
+    "scale_ms": 8,
+    "direction": "down"
+  },
+  "ge": {
+    "bad_loss_pct": 60,
+    "good_loss_pct": 0,
+    "mean_bad_ms": 40,
+    "min_bad_ms": 5,
+    "max_bad_ms": 200,
+    "mean_good_ms": 2360
+  },
+  "cap_down_mbps": 40,
+  "cap_up_mbps": 40,
+  "queue_ms": 100
+}
