@@ -39,6 +39,9 @@ pc_ps() {
     sed -u '/^Synced managed public-key/d'
 }
 
+# Echo -Agent $AGENT unless the arguments already name an agent.
+agent_arg() { local a; for a in "$@"; do [ "$a" = -Agent ] && return 0; done; printf '%s\n' -Agent "$AGENT"; }
+
 # Run one of the bin\*.ps1 scripts with quoted arguments.
 pc_script() {
   local script=$1; shift
@@ -141,11 +144,11 @@ case $cmd in
   ps) pc_ps "${1:?usage: pc.sh ps '<PowerShell>'}" ;;
   sync) sync_scripts ;;
   setup) sync_scripts; pc_script setup-toolchain.ps1 "$@" ;;
-  build) ref=${1:?usage: pc.sh build <ref> [args]}; shift; sync_scripts; pc_script build-windows.ps1 -Ref "$ref" -Agent "$AGENT" "$@" ;;
-  switch) sync_scripts; pc_script switch.ps1 "${1:?usage: pc.sh switch <stock|build-id>}" -Agent "$AGENT" "${@:2}" ;;
+  build) ref=${1:?usage: pc.sh build <ref> [args]}; shift; sync_scripts; mapfile -t ag < <(agent_arg "$@"); pc_script build-windows.ps1 -Ref "$ref" "${ag[@]}" "$@" ;;
+  switch) sync_scripts; mapfile -t ag < <(agent_arg "$@"); pc_script switch.ps1 "${1:?usage: pc.sh switch <stock|build-id>}" "${ag[@]}" "${@:2}" ;;
   status) sync_scripts; pc_script switch.ps1 status; pc_script lock.ps1 status ;;
   probe) sync_scripts; pc_script probe.ps1 "$@" ;;
-  lock) sync_scripts; pc_script lock.ps1 "${1:?usage: pc.sh lock <acquire|release|status> [name]}" "${@:2}" -Agent "$AGENT" ;;
+  lock) sync_scripts; mapfile -t ag < <(agent_arg "$@"); pc_script lock.ps1 "${1:?usage: pc.sh lock <acquire|release|status> [name]}" "${@:2}" "${ag[@]}" ;;
   verify) sync_scripts; verify "$@" ;;
   *) echo "unknown command: $cmd" >&2; exit 2 ;;
 esac
