@@ -23,6 +23,7 @@ extern "C" {
 }
 
 // local includes
+#include "abr/abr_session.h"
 #include "config.h"
 #include "display_device.h"
 #include "globals.h"
@@ -558,6 +559,9 @@ namespace stream {
     safe::signal_t controlEnd;  ///< Signal raised when the control channel exits.
 
     std::atomic<session::state_e> state;  ///< Current lifecycle state observed by stream workers.
+
+    std::shared_ptr<abr::stream_state_t> abr;  ///< Sunshine-NOAH ABR state, or null when `abr_enabled` is off.
+    safe::mail_raw_t::event_t<std::shared_ptr<abr::encoder_link_t>> abr_link_event;  ///< Publishes the ABR encoder link to the encode thread.
   };
 
   /**
@@ -1157,6 +1161,25 @@ namespace stream {
   }
 
   /**
+   * @brief Run a Sunshine-NOAH ABR controller tick for a session if one is due.
+   *
+   * @param session Session with ABR enabled and a connected control peer.
+   * @param now Current time.
+   */
+  void abr_tick(session_t &session, std::chrono::steady_clock::time_point now) {
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+    if (!session.abr->tick_due(now_ms)) {
+      return;
+    }
+
+    // ENet refreshes the host-side RTT only when the client acknowledges a reliable packet
+    // sent by the host. The client's own pings do not do that, so ping on every tick.
+    auto *peer = session.control.peer;
+    enet_peer_ping(peer);
+    session.abr->tick(now_ms, peer->roundTripTime > 0, peer->roundTripTime, peer->roundTripTimeVariance);
+  }
+
+  /**
    * @brief Run the broadcast control-channel worker thread.
    *
    * @param server RTSP server instance handling the request.
@@ -1193,6 +1216,9 @@ namespace stream {
     server->map(packetTypes[IDX_REQUEST_IDR_FRAME], [&](session_t *session, const std::string_view &payload) {
       BOOST_LOG(debug) << "type [IDX_REQUEST_IDR_FRAME]"sv;
 
+      if (session->abr) {
+        session->abr->on_idr_request();
+      }
       session->video.idr_events->raise(true);
     });
 
@@ -1206,8 +1232,21 @@ namespace stream {
         << "firstFrame [" << firstFrame << ']' << std::endl
         << "lastFrame [" << lastFrame << ']';
 
+      if (session->abr) {
+        session->abr->on_rfi_request();
+      }
       session->video.invalidate_ref_frames_events->raise(std::make_pair(firstFrame, lastFrame));
     });
+
+    // Sunshine-NOAH ABR: per-frame FEC status from Moonlight (otherwise dropped as an unknown type)
+    if (config::stream.abr_enabled) {
+      server->map(abr::frame_fec_status_type, [](session_t *session, const std::string_view &payload) {
+        BOOST_LOG(verbose) << "type [SS_FRAME_FEC_STATUS]"sv;
+        if (session->abr) {
+          session->abr->on_fec_status(payload);
+        }
+      });
+    }
 
     server->map(packetTypes[IDX_INPUT_DATA], [&](session_t *session, const std::string_view &payload) {
       BOOST_LOG(debug) << "type [IDX_INPUT_DATA]"sv;
@@ -1367,6 +1406,10 @@ namespace stream {
 
               send_hdr_mode(session, std::move(hdr_info));
             }
+
+            if (session->abr && session->control.peer) {
+              abr_tick(*session, now);
+            }
           }
 
           ++pos;
@@ -1379,7 +1422,8 @@ namespace stream {
         break;
       }
 
-      server->iterate(150ms);
+      // ABR ticks every 100 ms, so wake up more often when it is enabled
+      server->iterate(config::stream.abr_enabled ? 50ms : 150ms);
     }
 
     // Let all remaining connections know the server is shutting down
@@ -1595,7 +1639,7 @@ namespace stream {
         frame_header.frame_processing_latency = 0;
       }
 
-      auto fecPercentage = config::stream.fec_percentage;
+      auto fecPercentage = session->abr ? session->abr->fec_percentage() : config::stream.fec_percentage;
 
       // Insert space for packet headers
       auto blocksize = session->config.packetsize + MAX_RTP_HEADER_SIZE;
@@ -1668,6 +1712,13 @@ namespace stream {
         // unusually small packet size.
         // Generic Segmentation Offload on Linux can't do more than 64.
         send_batch_size = std::min<size_t>(64, send_batch_size);
+
+        // Sunshine-NOAH: optional slower pacing that spreads each frame over time
+        if (config::stream.noah_pacing_mbps > 0) {
+          const auto wire_ceiling_kbps = session->config.monitor.bitrate * (100 + config::stream.fec_percentage) / 100;
+          ratecontrol_packets_in_1ms = abr::pacing_packets_per_ms(config::stream.noah_pacing_mbps, wire_ceiling_kbps, blocksize);
+          send_batch_size = std::min(send_batch_size, ratecontrol_packets_in_1ms);
+        }
 
         // Don't ignore the last ratecontrol group of the previous frame
         auto ratecontrol_frame_start = std::max(ratecontrol_next_frame_start, std::chrono::steady_clock::now());
@@ -1830,6 +1881,10 @@ namespace stream {
 
           ++blockIndex;
           lowseq += shards.size();
+
+          if (session->abr) {
+            session->abr->on_frame_sent(static_cast<std::uint32_t>(shards.size()), static_cast<std::uint64_t>(shards.size()) * blocksize);
+          }
         });
 
         session->video.lowseq = lowseq;
@@ -2375,6 +2430,16 @@ namespace stream {
 
       session->control.peer = nullptr;
       session->state.store(state_e::STOPPED, std::memory_order_relaxed);
+
+      if (config::stream.abr_enabled) {
+        session->abr = std::make_shared<abr::stream_state_t>(
+          abr::make_params(config.monitor.bitrate, config::stream.abr_min_kbps, config::stream.fec_percentage, config::stream.abr_fec_min, config::stream.abr_fec_max),
+          config::stream.abr_metrics_path,
+          launch_session.id
+        );
+        session->abr_link_event = mail->event<std::shared_ptr<abr::encoder_link_t>>(mail::abr_link);
+        session->abr_link_event->raise(session->abr->link());
+      }
 
       session->mail = std::move(mail);
 

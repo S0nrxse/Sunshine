@@ -1793,6 +1793,16 @@ namespace config {
 
     int_between_f(vars, "fec_percentage", stream.fec_percentage, {1, 255});
 
+    bool_f(vars, "abr_enabled", stream.abr_enabled);
+    int_between_f(vars, "abr_min_kbps", stream.abr_min_kbps, {1, 1'000'000});
+    int_between_f(vars, "abr_fec_min", stream.abr_fec_min, {-1, 255});
+    int_between_f(vars, "abr_fec_max", stream.abr_fec_max, {-1, 255});
+    string_f(vars, "abr_metrics_path", stream.abr_metrics_path);
+    if (!stream.abr_metrics_path.empty() && fs::path {stream.abr_metrics_path}.is_relative()) {
+      stream.abr_metrics_path = (platf::appdata() / stream.abr_metrics_path).string();
+    }
+    int_between_f(vars, "noah_pacing_mbps", stream.noah_pacing_mbps, {0, 100'000});
+
     map_int_int_f(vars, "keybindings"s, input.keybindings);
 
     // This config option will only be used by the UI

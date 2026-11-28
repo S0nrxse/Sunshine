@@ -59,6 +59,7 @@ namespace mail {
   MAIL(invalidate_ref_frames);  ///< Invalidate ref frames.
   MAIL(gamepad_feedback);  ///< Gamepad feedback.
   MAIL(hdr);  ///< HDR.
+  MAIL(abr_link);  ///< Sunshine-NOAH ABR encoder link.
 #undef MAIL
 
 }  // namespace mail

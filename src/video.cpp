@@ -25,6 +25,7 @@ extern "C" {
 }
 
 // local includes
+#include "abr/abr_link.h"
 #include "cbs.h"
 #include "config.h"
 #include "display_device.h"
@@ -595,6 +596,28 @@ namespace video {
       if (!device->nvenc->invalidate_ref_frames(first_frame, last_frame)) {
         force_idr = true;
       }
+    }
+
+    /**
+     * @brief Whether NVENC can change the bitrate without being recreated.
+     *
+     * @return `true` when an NVENC encoder is available.
+     */
+    bool supports_live_bitrate() const override {
+      return device && device->nvenc;
+    }
+
+    /**
+     * @brief Reconfigure the NVENC rate control to a new bitrate.
+     *
+     * @param bitrate_kbps New target bitrate in kbps.
+     * @return `true` on success.
+     */
+    bool set_bitrate(int bitrate_kbps) override {
+      if (!device || !device->nvenc || bitrate_kbps <= 0) {
+        return false;
+      }
+      return device->nvenc->set_bitrate(static_cast<std::uint32_t>(bitrate_kbps));
     }
 
     /**
@@ -2440,6 +2463,16 @@ namespace video {
     auto idr_events = mail->event<bool>(mail::idr);
     auto invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
 
+    // Sunshine-NOAH ABR: bitrate targets from the control thread, applied between frames
+    std::shared_ptr<abr::encoder_link_t> abr_link;
+    int abr_bitrate_kbps = config.bitrate;
+    if (config::stream.abr_enabled) {
+      abr_link = mail->event<std::shared_ptr<abr::encoder_link_t>>(mail::abr_link)->view(0ms);
+      if (abr_link && !session->supports_live_bitrate() && !abr_link->unsupported.exchange(true)) {
+        BOOST_LOG(info) << "ABR: encoder "sv << encoder.name << " does not support live bitrate changes; bitrate stays at "sv << config.bitrate << " kbps"sv;
+      }
+    }
+
     {
       // Load a dummy image into the AVFrame to ensure we have something to encode
       // even if we timeout waiting on the first frame. This is a relatively large
@@ -2467,6 +2500,18 @@ namespace video {
 
       if (requested_idr_frame) {
         session->request_idr_frame();
+      }
+
+      if (abr_link) {
+        const auto previous_kbps = abr_bitrate_kbps;
+        const auto result = abr::apply_encoder_target(*abr_link, abr_bitrate_kbps, [&session](int kbps) {
+          return session->set_bitrate(kbps);
+        });
+        if (result == abr::apply_result_e::applied) {
+          BOOST_LOG(debug) << "ABR: encoder bitrate "sv << previous_kbps << " -> "sv << abr_bitrate_kbps << " kbps"sv;
+        } else if (result == abr::apply_result_e::unsupported) {
+          BOOST_LOG(info) << "ABR: encoder "sv << encoder.name << " rejected a live bitrate change; bitrate stays at "sv << abr_bitrate_kbps << " kbps"sv;
+        }
       }
 
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
@@ -2976,6 +3021,12 @@ namespace video {
     if (chosen_encoder->flags & PARALLEL_ENCODING) {
       capture_async(std::move(mail), config, channel_data);
     } else {
+      // Sunshine-NOAH ABR: the synchronous capture path does not apply live bitrate changes
+      if (config::stream.abr_enabled) {
+        if (auto abr_link = mail->event<std::shared_ptr<abr::encoder_link_t>>(mail::abr_link)->view(0ms); abr_link && !abr_link->unsupported.exchange(true)) {
+          BOOST_LOG(info) << "ABR: encoder "sv << chosen_encoder->name << " runs without live bitrate changes; bitrate stays at "sv << config.bitrate << " kbps"sv;
+        }
+      }
       safe::signal_t join_event;
       auto ref = capture_thread_sync.ref();
       ref->encode_session_ctx_queue.raise(sync_session_ctx_t {
