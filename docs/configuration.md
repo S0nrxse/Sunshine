@@ -2041,6 +2041,178 @@ supported on the current platform.
     </tr>
 </table>
 
+### abr_enabled
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Sunshine-NOAH: adapt the video bitrate and FEC to the client's network feedback (per-frame FEC
+            status, reference frame invalidation and IDR requests, and the control-stream round-trip time).
+            The bitrate never exceeds what Sunshine would use without this option. Live bitrate changes need
+            the Windows NVENC encoder; other encoders keep a fixed bitrate (logged once), while adaptive FEC
+            still applies. See `noah/ABR.md` for the design.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            disabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            abr_enabled = enabled
+            @endcode</td>
+    </tr>
+</table>
+
+### abr_min_kbps
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Sunshine-NOAH: lowest video bitrate, in Kbps, that adaptive bitrate may choose.
+            @note{Only used when [abr_enabled](#abr_enabled) is enabled.}
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            2000
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">1-1000000</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            abr_min_kbps = 3000
+            @endcode</td>
+    </tr>
+</table>
+
+### abr_fec_min
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Sunshine-NOAH: lowest FEC percentage that adaptive FEC may choose. Adaptive FEC is active when
+            `abr_fec_min` is lower than `abr_fec_max`. FEC overhead is taken out of the video bitrate, so video
+            plus FEC stays within the bitrate Sunshine would otherwise send. `-1` uses
+            [fec_percentage](#fec_percentage).
+            @note{Only used when [abr_enabled](#abr_enabled) is enabled.}
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            -1
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">-1-255</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            abr_fec_min = 10
+            @endcode</td>
+    </tr>
+</table>
+
+### abr_fec_max
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Sunshine-NOAH: highest FEC percentage that adaptive FEC may choose. `-1` uses
+            [fec_percentage](#fec_percentage).
+            @note{Only used when [abr_enabled](#abr_enabled) is enabled.}
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            -1
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">-1-255</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            abr_fec_max = 40
+            @endcode</td>
+    </tr>
+</table>
+
+### abr_metrics_path
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Sunshine-NOAH: write one CSV row per adaptive bitrate controller tick (every 100 ms): time,
+            feedback, loss, RTT and queueing-delay signals, decision, bitrate and FEC. A path ending in `.csv`
+            is appended to; any other path is a directory that gets one `abr_<session>_<time>.csv` file per
+            session. Relative paths are under the configuration directory. Empty disables metrics.
+            @note{Only used when [abr_enabled](#abr_enabled) is enabled.}
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            abr_metrics_path = abr-metrics
+            @endcode</td>
+    </tr>
+</table>
+
+### noah_pacing_mbps
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Sunshine-NOAH: pace video packets at this rate, in Mbps, instead of about 800 Mbps, so that each
+            frame is spread over time rather than sent as one burst. This can reduce loss on weak Wi-Fi and
+            routers with shallow queues. The rate is never lower than twice the session's video bitrate
+            (including FEC). `0` keeps the upstream pacing. Independent of [abr_enabled](#abr_enabled).
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            0
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">0-100000</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            noah_pacing_mbps = 150
+            @endcode</td>
+    </tr>
+</table>
+
 ### qp
 
 <table>

@@ -1,0 +1,294 @@
+# Sunshine-NOAH adaptive bitrate and FEC (ABR)
+
+Owner: ABR agent. Branch `noah/abr`. Read with [GOALS.md](GOALS.md) and [COORDINATION.md](COORDINATION.md).
+
+Status (2026-11-28):
+- Implemented and unit-tested on Linux (44 ABR tests, plus the full upstream suite).
+- Simulated against models of the GOALS profiles (numbers below).
+- Not yet measured on a real stream. BENCH and the lead do that.
+
+## 1. What feedback Sunshine can get
+
+Sources:
+- moonlight-common-c at `f900dd47`, the commit moonlight-qt `v6.2.0` pins (`moonlight-common-c/moonlight-common-c`).
+- Sunshine `v2026.914.233613`, whose own submodule is two commits older (`62e06638`). The difference does not
+  touch feedback.
+
+Moonlight sees Sunshine as a "Sunshine" host because Sunshine reports `appversion` `7.1.431.-1`.
+`IS_SUNSHINE()` is `AppVersionQuad[3] < 0`. The control stream is ENet over UDP. With current clients it is
+encrypted (`controlProtocolType` 13, `SS_ENC_CONTROL_V2`). Sunshine decrypts the message and re-dispatches the
+inner `type` and payload to the same handlers. An unencrypted ENet message is `u16 type` (LE) followed by the
+payload.
+
+| Message | Type | Direction | When | Format | Upstream Sunshine |
+| --- | --- | --- | --- | --- | --- |
+| Periodic ping | `0x0200` | client to host | every 100 ms (`PERIODIC_PING_INTERVAL_MS`), ENet **reliable** | `u16 4, u32 0` | logs at verbose |
+| Loss stats | `0x0201` | client to host | **never sent to Sunshine**: only when `!usePeriodicPing` (GFE older than 7.1.415). Sunshine reports 7.1.431 | 32 B LE: `u32 0, u32 50, u32 1000, u64 lastGoodFrame, u32 0, u32 0, u32 0x14`. The "loss count" is always 0 | logs at verbose |
+| Frame FEC status `SS_FRAME_FEC_STATUS` | `0x5502` | client to host. The same value is "Set RGB LED" host to client | per FEC block that **needed recovery or was dropped** | 21 B packed, **big-endian**, see below | unknown type, debug log |
+| IDR request | `0x0302` | client to host | decoder needs an IDR, RFI unsupported, or the RFI queue overflowed. ENet reliable, urgent channel | `u8[2]` zero | raises IDR |
+| RFI `SS_RFI_REQUEST` | `0x0301` | client to host | frames lost or certainly unrecoverable, including "speculative RFI" before the frame completes. ENet reliable, urgent | 24 B LE: `u32 first, u32 reserved, u32 last, u32 reserved[3]` | read as two `int64`, raises RFI |
+| LTR ACK `SS_LTR_FRAME_ACK` | `0x0350` | client to host | only for frames marked LTR. Sunshine never marks LTR | `u32 frame, u32 0` | unhandled |
+
+### FEC status in detail
+
+`SS_FRAME_FEC_STATUS` (`Video.h`, filled by `reportFinalFrameFecStatus()` in `RtpVideoQueue.c`):
+
+```
+u32 frameIndex                          (big-endian, like every field)
+u16 highestReceivedSequenceNumber
+u16 nextContiguousSequenceNumber
+u16 missingPacketsBeforeHighestReceived (gaps below the highest RTP sequence received)
+u16 totalDataPackets
+u16 totalParityPackets
+u16 receivedDataPackets
+u16 receivedParityPackets
+u8  fecPercentage                       (from the packet's fecInfo, i.e. what Sunshine actually used)
+u8  multiFecBlockIndex
+u8  multiFecBlockCount
+```
+
+- **Unconditional for Sunshine hosts.** `connectionSendFrameFecStatus()` returns early only if
+  `!IS_SUNSHINE()`. The client always advertises `ML_FF_FEC_STATUS | ML_FF_SESSION_ID_V1` in the SDP
+  `x-ml-general.featureFlags` to Sunshine hosts. The server does not have to advertise anything.
+- **Only lossy blocks are reported.** Messages are generated (a) after a Reed-Solomon recovery that had to
+  rebuild data shards, and (b) when a block is abandoned because the next block or frame started arriving
+  (unrecoverable). A clean link sends nothing, and a frame that lost every packet sends nothing (it shows up
+  as an RFI or IDR request instead).
+- **Delivery.** Messages go into a bounded queue (dropped when it is full). The `LossStats` thread flushes
+  the queue every 100 ms before its periodic ping, sending each message `ENET_PACKET_FLAG_UNSEQUENCED`
+  (unreliable). Reports therefore arrive 0-100 ms plus one-way delay after the loss, in bursts, and may be lost
+  themselves.
+- **Counting lost packets.** For an unrecoverable block every missing shard is lost
+  (`total - received`), because the report is sent only after later data arrived. A recovered block is
+  reported as soon as recovery succeeds, while trailing parity may still be in flight, so only
+  `missingPacketsBeforeHighestReceived` is counted. See `abr::frame_fec_status_t::lost_packets()`.
+
+### RTT on the control stream
+
+- ENet keeps `roundTripTime` (smoothed, gain 1/8, rounded up) and `roundTripTimeVariance` (gain 1/4) per
+  peer. It updates them only when **this side's reliable commands are acknowledged**.
+- The client's 100 ms reliable pings refresh the **client's** RTT, not the host's.
+- ENet's own keep-alive ping (`ENET_PEER_PING_INTERVAL` 500 ms) fires only when nothing was *received* for
+  500 ms. That never happens, because the client pings every 100 ms.
+- Upstream Sunshine sends reliable data only for HDR mode, rumble, LEDs and termination. **The host-side
+  RTT in upstream is therefore stale for most of a session.**
+- The fork calls `enet_peer_ping()` on every controller tick (every 100 ms; a few bytes). That gives roughly
+  one acknowledgement between ticks. `abr::rtt_sample_estimator_t` recovers the raw sample from the change of
+  the smoothed value, `prev + 8*delta` (rounding-corrected), which removes ENet's ~0.8 s smoothing lag.
+- The RTT includes the client's ACK scheduling (its control receive thread). This adds a few ms of noise but
+  does not bias the queueing-delay signal, which is relative to the minimum.
+
+### What is not available
+
+There is no receive rate, no per-packet arrival time and no client-side jitter. Moonlight's overlay statistics
+stay on the client. Delivered rate is therefore inferred as `sent * (1 - loss)`, and capacity from the queue
+growth rate (section 2).
+
+## 2. Controller design
+
+The code is `src/abr/abr_controller.{h,cpp}`. It is pure C++ with no Sunshine dependencies: time and feedback
+come in as `abr::tick_input_t`, and `abr::decision_t` comes out. It ticks every 100 ms on the control thread.
+
+### Budgets and bounds
+
+- `B_max` is the encoder bitrate **upstream would use** for this session (`config.monitor.bitrate`, after
+  Sunshine's FEC, audio and overhead deductions). For 20 Mbps, 20% FEC and stereo that is **14 988 kbps**.
+- The **wire budget** `W` is video plus FEC. Its ceiling is `W_max = B_max * (100 + fec_percentage) / 100`,
+  the most upstream itself puts on the wire.
+- The encoder gets `B = clamp(floor(W * 100 / (100 + F)), abr_min_kbps, B_max)`. FEC overhead is always
+  taken from the video share, so `B * (1 + F/100) <= W <= W_max`. The bitrate never exceeds the client's
+  request or upstream's choice, and with `F = fec_percentage` on a clean link `B = B_max` exactly (P0 parity).
+- Lowering FEC below `fec_percentage` does **not** raise `B` above `B_max`. It only reduces wire usage.
+
+### Signals per tick
+
+| Signal | Definition |
+| --- | --- |
+| Loss ratio `L` | `lost / sent` over a 500 ms window (lost from FEC status, sent counted by the video thread) |
+| Lossy ticks | ticks in that window whose own ratio is ≥ 3% (separates sustained loss from a burst) |
+| Queueing delay `q` | min(raw RTT, last 200 ms) − min(raw RTT, last 30 s). The short minimum rejects Wi-Fi spikes (e.g. AWDL); bufferbloat raises every sample |
+| Delay gradient `g` | change of `q` over 300 ms, in ms per ms |
+| Capacity estimate | `C = sent_rate / (1 + g)` when `g ≥ 0.05` (a queue growing at `g` drains at `S/(1+g)`) |
+| Loss envelope | max(L) decaying with an 8 s half-life, updated only when `q < 15 ms` (FEC sizing) |
+
+### AIMD with hysteresis
+
+The controller ignores everything during a 2 s warm-up.
+
+**Congestion (decrease).** Any of the following conditions:
+- `q ≥ 30 ms` held for 200 ms (`delay`), or `q ≥ 100 ms` immediately (`delay_heavy`). This is the
+  delay-gradient path. It fires before the queue overflows.
+- `L ≥ 3%` with ≥3 lossy ticks and `q ≥ 15 ms` (`loss_with_delay`): congestion loss.
+- `L ≥ 10%` with ≥4 lossy ticks and no queueing, **only once FEC is already at `abr_fec_max`** (`loss_only`).
+  This most likely is Wi-Fi loss rather than congestion. The cut is a gentle ×0.9, and after two loss-only cuts
+  that did not reduce loss, further loss-only cuts stop until the link has been clean for 1 s.
+- `L ≥ 40%` with ≥3 lossy ticks (`loss_severe`): immediate.
+
+**Decrease size.** The new budget is the smallest of:
+- `W × 0.85` for delay, or `W × 0.7` for heavy delay.
+- `W × (1 − 1.5L)`, bounded to [0.5, 0.85].
+- `0.9 × sent × (1 − L)` when loss comes with queueing (below the delivered rate).
+- `0.75 × C` when a capacity estimate exists (drains the queue in one step).
+
+The result is never below `W × 0.5` or the floor.
+
+**Hold.**
+- Decreases are at least max(500 ms, srtt + 200 ms) apart.
+- For 2 s after a decrease, another decrease needs a signal that is *not improving* (the queue and loss have
+  not fallen below 80% of their values at the last cut). This stops repeated cuts on stale feedback while the
+  queue drains.
+
+**Increase.**
+- Only on clean ticks (`L < 2%`, `q < 15 ms`, no congestion), starting 1 s after the last dirty tick, and at
+  most every 500 ms.
+- The step accelerates: 7.5% of `W_max`, then ×1.5 per consecutive step, up to 15%.
+- Below `0.95 ×` the last congestion rate (the capacity estimate if there was one) the ramp is fast and
+  reaches the zone in one step.
+- Inside the zone the controller **probes** at 2% of `W_max` per second. The probe spacing doubles (up to
+  2.5 s, with a proportionally larger step) when congestion keeps recurring at the same rate (±15%), which is
+  a stable bottleneck.
+- Above the old congestion rate, if the queue stays below 8 ms for 700 ms, the rate is forgotten and the fast
+  ramp resumes. This is how it gets back to the ceiling within about 5 s after capacity returns (GOALS P4).
+- The congestion rate is also forgotten after 20 s.
+
+**Applying.** Encoder bitrate increases smaller than 1% of `B_max` are not applied. Decreases always are.
+
+### Adaptive FEC
+
+- Active when `abr_fec_min < abr_fec_max`. Both default to `fec_percentage`, which means fixed FEC (upstream).
+- Target: `F = 100·m/(1−m)` with `m = min(2.5 × envelope, 0.8)`, rounded up to 5 and clamped to
+  [`abr_fec_min`, `abr_fec_max`]. The 2.5 margin accounts for loss arriving in bursts, so the frames that are hit
+  lose more than the average.
+- Fast attack (every 200 ms). Slow release: no decrease for 10 s after an increase, then at most every 5 s,
+  straight to the target.
+- Loss that comes with queueing is excluded. That is congestion, and extra FEC would only take bitrate from
+  video.
+- The session starts at `fec_percentage` and keeps it for 10 s.
+- With an encoder that cannot change bitrate, `B` stays at `B_max`. FEC is then capped where
+  `B × (1 + F) ≤ W_max`, so it stays ≤ `fec_percentage`.
+
+### Send pacing (`noah_pacing_mbps`)
+
+- Upstream paces each frame at about 800 Mbps, so a 20 Mbps frame leaves in about 0.4 ms as one burst.
+- With `noah_pacing_mbps = R` the sender spreads packets at `R`, but never below 2 × the session's wire ceiling,
+  so an average frame still leaves within half a frame interval.
+- It also limits each `send_batch()` to one millisecond of packets (otherwise pacing would only act between
+  64-packet batches).
+- `0` keeps the upstream code path exactly. The option is independent of `abr_enabled`.
+- Trade-off: large IDR frames take longer to send, by `size / R`.
+
+### Simulation results
+
+These come from the closed-loop simulator in `tests/unit/abr_test_simulator.h`: bottleneck queue,
+Gilbert-Elliott loss, ENet-like RTT, 100 ms ticks, 20 Mbps session (`B_max` 14 988), FEC 10-40%. They are
+**models**, not measurements.
+
+| Scenario | Result |
+| --- | --- |
+| Clean / P1-like | 0 bitrate changes. FEC 20 → 10 after 10 s. Bitrate at `B_max` throughout |
+| P2-like (≈1% bursty loss, jitter, 40 Mbps cap) | 15 changes in 80 s (0.19/s). Back at `B_max` |
+| P3-like (≈3% bursty loss, +50-110 ms spikes in 20% of ticks, 30 Mbps cap) | 30 changes in 80 s (0.38/s). FEC 40%, bitrate ≥ 69% of `B_max` |
+| P4 (60→12 Mbps for 20 s, 150 ms queue), 65 runs over 5 seeds and 13 drop lengths | first cut +300 ms. p95 queueing during the drop: median 40 ms, max 75 ms (a fixed-rate sender keeps 150 ms). Recovery to ≥90%: median 2.3 s, max 4.7 s |
+| P5 (10/40 Mbps every 10 s, 100 ms queue) | 0.70 changes/s. Queue ≤ 100 ms. 0.5% loss |
+| Fixed 12 Mbps bottleneck | 0.63 changes/s (the AIMD probe cycle). Queue ≤ 57 ms, no loss |
+| 12% random loss, sustained | FEC to 40% within 300 ms. Two ×0.9 cuts, then stops (loss did not respond). Bitrate 69% |
+
+## 3. Implementation map
+
+New files:
+
+| File | Contents |
+| --- | --- |
+| `src/abr/abr_controller.{h,cpp}` | pure controller, metrics CSV header and row |
+| `src/abr/abr_feedback.{h,cpp}` | `SS_FRAME_FEC_STATUS` and RFI parsing, feedback accumulator, raw-RTT estimator, pacing helper |
+| `src/abr/abr_link.h` | atomic hand-off of the bitrate target from the control thread to the encode thread |
+| `src/abr/abr_session.{h,cpp}` | per-session runtime: ticks, metrics file, rate-limited info logs |
+
+Hooks in upstream files (all inactive unless `abr_enabled` or `noah_pacing_mbps` is set):
+
+| File | Hook |
+| --- | --- |
+| `src/stream.cpp` | handler for `0x5502`; IDR and RFI counting; `abr_tick()` (ENet ping, then tick) in the control loop, which wakes every 50 ms instead of 150 ms when ABR is on; per-frame FEC from ABR; sent-packet counting; pacing |
+| `src/video.cpp` | `encode_run()` reads the link from mail `abr_link` and applies targets between frames; encoders without support (and the synchronous capture path) mark the link unsupported and log once |
+| `src/video.h` | `encode_session_t::supports_live_bitrate()` and `set_bitrate()`, which default to unsupported |
+| `src/nvenc/nvenc_encoder.h` | `set_bitrate()`, default unsupported |
+| `src/nvenc/nvenc_base.{h,cpp}` | `set_bitrate()` through `nvEncReconfigureEncoder`, see below |
+| `src/config.{h,cpp}` | the six options |
+| `src/globals.h` | `MAIL(abr_link)` |
+| `docs/configuration.md`, `config.html`, `Advanced.vue`, `en.json` | required by upstream's `ConfigConsistencyTest` |
+
+`nvEncReconfigureEncoder` details:
+- It reuses the saved `NV_ENC_INITIALIZE_PARAMS` and `NV_ENC_CONFIG`, so the GOP, references, preset, tuning
+  and split mode are unchanged.
+- It changes `averageBitRate`, and scales `vbvBufferSize` and `vbvInitialDelay` by `new / initial` bitrate, so
+  the VBV keeps holding the same number of frames.
+- It sets `resetEncoder = 0` and `forceIDR = 0`, and runs on the encode thread between frames (encode is
+  synchronous, so nothing is in flight).
+- On failure it logs, marks the link unsupported, and the controller falls back to a fixed bitrate.
+- It compiles against NVENC SDK 11.0, 12.0 and 13.0 headers. SDK 11 has no `reserved` field in
+  `NV_ENC_RECONFIGURE_PARAMS`, so the code does not name that field.
+
+Threads:
+- Control thread: feedback, tick, ENet ping, CSV.
+- Video send thread: atomics only (FEC load, sent counters).
+- Encode thread: atomics only (target and applied values).
+
+### Configuration
+
+```
+abr_enabled = enabled
+abr_min_kbps = 3000          # floor, default 2000
+abr_fec_min = 10             # -1 (default) = fec_percentage
+abr_fec_max = 40             # -1 (default) = fec_percentage
+abr_metrics_path = abr-metrics   # dir (one file per session) or *.csv; relative = config dir
+noah_pacing_mbps = 0         # e.g. 100-200 to try pacing
+```
+
+These are the suggested starting values for the owner's 20 Mbps setup. `fec_percentage` stays at 20 and defines
+the wire ceiling.
+
+### Metrics CSV columns
+
+One row per tick:
+- `t_ms`, time since the first tick.
+- Per-tick input: `packets_sent`, `bytes_sent`, `packets_lost`, `blocks_reported`, `blocks_unrecoverable`,
+  `rfi_requests`, `idr_requests`.
+- RTT: `rtt_sample_ms`, `srtt_ms`, `rttvar_ms`, `base_rtt_ms`, `short_rtt_ms`.
+- Derived signals: `queue_delay_ms`, `delay_gradient`, `capacity_kbps` (nonzero on cuts with an estimate),
+  `loss_ratio`, `loss_envelope`, `lossy_ticks`, `events`, `sent_kbps`.
+- Decision: `congested`, `reasons` (`+`-joined), `action` (`warmup`, `hold`, `decrease`, `increase` or
+  `probe`), `wire_budget_kbps`, `bitrate_kbps`, `fec_percentage`.
+- Flags: `bitrate_changed`, `fec_changed`, `adapt_bitrate` (0 once the encoder refused a live change).
+
+Logs (info level):
+- One line when a session starts with ABR.
+- Bitrate and FEC changes, at most one line per second, with a count of the changes it folded in.
+- The fixed-bitrate fallback, once.
+- A session summary at the end.
+
+## 4. Verification
+
+- `test_sunshine --gtest_filter='Abr*'` runs 44 tests: controller scenarios, feedback parsing, link, session and
+  metrics, and config parsing.
+- The full Linux suite and `ConfigConsistencyTest` were run on NOAH in an Ubuntu 24.04 / GCC 14 container.
+- The Windows build of `noah/abr` goes through `noah/build/build-windows.ps1`.
+
+## 5. Open questions for tuning
+
+1. **P2/P3 loss shape.** The thresholds assume bursty Wi-Fi loss shows no queueing. Compare the real
+   `queue_delay_ms` during AWDL bursts in the CSV. If spikes leak through the 200 ms minimum, widen it to 300 ms
+   (better P3 stability, but about 20 ms worse P4 p95).
+2. **FEC margin 2.5 and range 10-40%.** Check `blocks_unrecoverable` against `fec_percentage` in the CSV. The
+   per-block loss fraction from FEC status could size FEC more directly than the window envelope.
+3. **Stable bottleneck below the request.** The controller makes 0.6 changes/s there (the AIMD probe cycle). That
+   case is not one of the steady GOALS profiles (P1-P3 caps are above 20 Mbps), but it appears at 40 Mbps or on
+   poor links. A longer probe backoff trades this against P4 recovery time.
+4. **Loss-only cuts.** Keep the gentle ×0.9 cut for loss with no queueing (a hedge for policers and shallow
+   queues), or rely on FEC alone?
+5. **Pacing rate.** Start BENCH at `noah_pacing_mbps` 100 and 200 on P2/P3. Watch host latency and IDR send
+   time.
+6. **Bitrate change cost.** NVENC reconfiguration without an IDR may briefly over- or undershoot the VBV. Check
+   frame sizes after a change in the NVENC debug log ("encoded frame sizes").
+7. **Benchmark definition.** "≥ 90% of requested bitrate" for P4: upstream's own encoder bitrate is 75% of the
+   requested 20 Mbps (it deducts FEC and audio), so the comparison should be against `B_max` or the baseline's
+   clean bitrate.

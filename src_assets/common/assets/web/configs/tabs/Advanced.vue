@@ -1,6 +1,7 @@
 <script setup>
 import { ref } from 'vue'
 import PlatformLayout from '../../PlatformLayout.vue'
+import Checkbox from '../../Checkbox.vue'
 
 const props = defineProps([
   'platform',
@@ -18,6 +19,49 @@ const config = ref(props.config)
       <label for="fec_percentage" class="form-label">{{ $t('config.fec_percentage') }}</label>
       <input type="text" class="form-control" id="fec_percentage" placeholder="20" v-model="config.fec_percentage" />
       <div class="form-text">{{ $t('config.fec_percentage_desc') }}</div>
+    </div>
+
+    <!-- Sunshine-NOAH: Adaptive Bitrate -->
+    <Checkbox class="mb-3"
+              id="abr_enabled"
+              locale-prefix="config"
+              v-model="config.abr_enabled"
+              default="false"
+    ></Checkbox>
+
+    <!-- Sunshine-NOAH: Adaptive Bitrate Minimum -->
+    <div class="mb-3">
+      <label for="abr_min_kbps" class="form-label">{{ $t('config.abr_min_kbps') }}</label>
+      <input type="number" class="form-control" id="abr_min_kbps" placeholder="2000" min="1" v-model="config.abr_min_kbps" />
+      <div class="form-text">{{ $t('config.abr_min_kbps_desc') }}</div>
+    </div>
+
+    <!-- Sunshine-NOAH: Adaptive FEC Minimum -->
+    <div class="mb-3">
+      <label for="abr_fec_min" class="form-label">{{ $t('config.abr_fec_min') }}</label>
+      <input type="number" class="form-control" id="abr_fec_min" placeholder="-1" min="-1" max="255" v-model="config.abr_fec_min" />
+      <div class="form-text">{{ $t('config.abr_fec_min_desc') }}</div>
+    </div>
+
+    <!-- Sunshine-NOAH: Adaptive FEC Maximum -->
+    <div class="mb-3">
+      <label for="abr_fec_max" class="form-label">{{ $t('config.abr_fec_max') }}</label>
+      <input type="number" class="form-control" id="abr_fec_max" placeholder="-1" min="-1" max="255" v-model="config.abr_fec_max" />
+      <div class="form-text">{{ $t('config.abr_fec_max_desc') }}</div>
+    </div>
+
+    <!-- Sunshine-NOAH: Adaptive Bitrate Metrics -->
+    <div class="mb-3">
+      <label for="abr_metrics_path" class="form-label">{{ $t('config.abr_metrics_path') }}</label>
+      <input type="text" class="form-control" id="abr_metrics_path" placeholder="abr-metrics" v-model="config.abr_metrics_path" />
+      <div class="form-text">{{ $t('config.abr_metrics_path_desc') }}</div>
+    </div>
+
+    <!-- Sunshine-NOAH: Video Send Pacing -->
+    <div class="mb-3">
+      <label for="noah_pacing_mbps" class="form-label">{{ $t('config.noah_pacing_mbps') }}</label>
+      <input type="number" class="form-control" id="noah_pacing_mbps" placeholder="0" min="0" v-model="config.noah_pacing_mbps" />
+      <div class="form-text">{{ $t('config.noah_pacing_mbps_desc') }}</div>
     </div>
 
     <!-- Quantization Parameter -->
