@@ -1,0 +1,2 @@
+# Upstream ignores every build/ directory; noah/build holds the fork's build scripts.
+!build/
