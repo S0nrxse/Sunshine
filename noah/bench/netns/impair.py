@@ -6,14 +6,19 @@
     impair.py run   PROFILE.json --t0-file F --duration S --log impair.csv
     impair.py clear                                          remove all bench qdiscs
 
-The path is built by bench-net.sh. Each direction has two netem stages:
+The path is built by bench-net.sh. Each direction crosses two netem stages, in this order:
 
-  stage A (down: bh0, up: bc0): base one-way delay (RTT/2), jitter (down only: profile jitter
-      is an RTT quantity measured with ping, so it is applied once), random loss, and the
-      loss of the time-domain Gilbert-Elliott model (see below). A 10 Gbit/s netem rate keeps
-      jittered packets in FIFO order, as on a real link.
-  stage B (down: br1, up: br0): capacity (netem rate) with a tail-drop queue sized in ms of
-      the current capacity, plus scheduled delay spikes.
+  down: link (bh0) -> wifi (br1)        up: wifi (bc0) -> link (br0)
+
+  link: capacity (netem rate) with a tail-drop queue sized in ms of the current capacity.
+      This is the bottleneck (the Mesh/WAN path or the contended Wi-Fi), where bufferbloat
+      builds up.
+  wifi: the client's Wi-Fi hop. Base one-way delay (RTT/2), jitter (down only: profile jitter
+      is an RTT quantity measured with ping, so it is applied once), random loss, the loss of
+      the time-domain Gilbert-Elliott model, and delay spikes (down only, see below). A
+      10 Gbit/s netem rate keeps packets in FIFO order. A spike holds packets and then
+      releases them at that rate, as an access point does after the client returns to its
+      channel, so a spike does not turn into a long drain behind the capacity limit.
 
 Everything time-varying is planned up front from the profile seed, relative to t=0 (stream
 start, read from --t0-file), so two runs of a profile see the same impairment timeline.
@@ -40,10 +45,10 @@ TC = os.environ.get("TC", "/opt/noah-bench/iproute2/sbin/tc")
 TC_LIB_DIR = os.environ.get("TC_LIB_DIR", "/opt/noah-bench/tc-dist")
 PKT_BYTES = 1300  # queue limits are computed for MTU-sized packets (Mesh MTU 1300)
 STAGES = {  # (direction, stage) -> (netns or None, device)
-    ("down", "A"): (None, "bh0"),
-    ("down", "B"): ("bench-r", "br1"),
-    ("up", "A"): ("bench-c", "bc0"),
-    ("up", "B"): ("bench-r", "br0"),
+    ("down", "link"): (None, "bh0"),
+    ("down", "wifi"): ("bench-r", "br1"),
+    ("up", "wifi"): ("bench-c", "bc0"),
+    ("up", "link"): ("bench-r", "br0"),
 }
 
 
@@ -156,16 +161,16 @@ def capacity_at(profile, direction, t):
     return cap
 
 
-def stage_a(profile, direction, ge_bad, seed):
+def stage_wifi(profile, direction, ge_bad, extra_ms, seed):
     rtt = profile.get("rtt_ms", 0)
     j = profile.get("jitter")
     loss = profile.get("loss_random_pct", 0.0)
     ge = profile.get("ge")
     if ge:
         loss = ge["bad_loss_pct"] if ge_bad else ge.get("good_loss_pct", 0.0)
-    if not rtt and not j and not loss:
+    if not rtt and not j and not loss and not extra_ms:
         return None
-    args = ["delay", f"{rtt / 2:.3f}ms"]
+    args = ["delay", f"{rtt / 2 + extra_ms:.3f}ms"]
     if j and j.get("direction", "down") == direction:
         if j.get("dist") == "mix":
             args += [f"{j['scale_ms']}ms", "distribution", j["dist_name"]]
@@ -177,23 +182,29 @@ def stage_a(profile, direction, ge_bad, seed):
     return args
 
 
-def stage_b(profile, direction, t, extra_ms, seed):
+def stage_link(profile, direction, t, seed):
     cap = capacity_at(profile, direction, t)
-    if not cap and not extra_ms:
+    if not cap:
         return None
-    args = []
-    if extra_ms:
-        args += ["delay", f"{extra_ms}ms"]
     queue_ms = profile.get("queue_ms", 100)
-    sp = profile.get("spikes")
-    headroom_ms = sp["max_ms"] if sp and sp.get("direction", "down") == direction else 0
-    if cap:
-        limit = math.ceil(cap * 1e6 / 8 * (queue_ms + headroom_ms) / 1000 / PKT_BYTES)
-        args += ["rate", f"{cap}mbit", "limit", str(max(limit, 16))]
-    else:
-        args += ["limit", "100000"]
-    args += ["seed", str(seed)]
-    return args
+    limit = math.ceil(cap * 1e6 / 8 * queue_ms / 1000 / PKT_BYTES)
+    return ["rate", f"{cap}mbit", "limit", str(max(limit, 16)), "seed", str(seed)]
+
+
+def change_points(profile, direction, duration_s):
+    pts = {0.0}
+    sched = profile.get("capacity_schedule")
+    if sched and sched["direction"] == direction:
+        period = sched.get("repeat_s")
+        starts = [ts for ts, _ in sched["steps"]]
+        if period:
+            n = 0
+            while n * period < duration_s:
+                pts.update(n * period + ts for ts in starts)
+                n += 1
+        else:
+            pts.update(starts)
+    return pts
 
 
 def plan(profile, duration_s):
@@ -211,37 +222,29 @@ def plan(profile, duration_s):
             args = args[:-1] + [str(seed_for(seed, d, s, k))]
         events.append((round(t, 4), d, s, args))
 
-    # stage A: initial, then each GE transition (both directions share the episode timeline)
-    for d in ("down", "up"):
-        add(0.0, d, "A", stage_a(profile, d, False, 0))
-        for (a, b) in eps:
-            add(a, d, "A", stage_a(profile, d, True, 0))
-            add(b, d, "A", stage_a(profile, d, False, 0))
-    # stage B: change points of capacity and spikes
-    for d in ("down", "up"):
-        pts = {0.0}
-        sched = profile.get("capacity_schedule")
-        if sched and sched["direction"] == d:
-            period = sched.get("repeat_s")
-            starts = [ts for ts, _ in sched["steps"]]
-            if period:
-                n = 0
-                while n * period < duration_s:
-                    pts.update(n * period + ts for ts in starts)
-                    n += 1
-            else:
-                pts.update(starts)
-        my_spikes = [s for s in spikes if profile["spikes"].get("direction", "down") == d]
-        for a, b, _ in my_spikes:
-            pts.update((a, b))
+    def emit(d, stage, pts, args_at):
         last = None
         for t in sorted(p for p in pts if p < duration_s):
-            extra = next((e for a, b, e in my_spikes if a - 1e-9 <= t < b - 1e-9), 0)
-            args = stage_b(profile, d, t, extra, 0)
+            args = args_at(t)
             key = tuple(args[:-1]) if args else None
             if key != last:
-                add(t, d, "B", args)
+                add(t, d, stage, args)
                 last = key
+
+    sp_dir = profile["spikes"].get("direction", "down") if profile.get("spikes") else None
+    for d in ("down", "up"):
+        # wifi: GE transitions (shared by both directions) and this direction's spike windows
+        my_spikes = spikes if sp_dir == d else []
+        pts = {0.0}
+        for a, b in eps:
+            pts.update((a, b))
+        for a, b, _ in my_spikes:
+            pts.update((a, b))
+        emit(d, "wifi", pts, lambda t, my_spikes=my_spikes, d=d: stage_wifi(
+            profile, d, any(a - 1e-9 <= t < b - 1e-9 for a, b in eps),
+            next((e for a, b, e in my_spikes if a - 1e-9 <= t < b - 1e-9), 0), 0))
+        # link: capacity schedule
+        emit(d, "link", change_points(profile, d, duration_s), lambda t, d=d: stage_link(profile, d, t, 0))
     events.sort(key=lambda e: (e[0], e[1], e[2]))
     return events, eps, spikes
 
