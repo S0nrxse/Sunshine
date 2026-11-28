@@ -144,16 +144,19 @@ function Wait-Healthy([string]$ExpectedExe, [int]$TimeoutSec) {
 }
 
 function Restore-Stock {
+  # Stock needs about 25 s to serve serverinfo (the encoder probe runs first), so a
+  # short -HealthTimeoutSec for a build must not shorten the stock restore.
+  $stockTimeout = [math]::Max($HealthTimeoutSec, 90)
   Log 'restoring stock'
   try { Stop-Svc $NoahService } catch { Log "WARN $_" }
   Wait-NoSunshine
   $s = Get-Svc $StockService
   if ($s.State -eq 'Stopped') { Start-Svc $StockService }
-  if (Wait-Healthy (Join-Path $StockDir 'sunshine.exe') $HealthTimeoutSec) { Log 'stock restored'; return $true }
+  if (Wait-Healthy (Join-Path $StockDir 'sunshine.exe') $stockTimeout) { Log 'stock restored'; return $true }
   # One retry: restart the stock service.
   Log 'WARN stock not healthy; restarting it once'
   Stop-Svc $StockService; Wait-NoSunshine; Start-Svc $StockService
-  if (Wait-Healthy (Join-Path $StockDir 'sunshine.exe') $HealthTimeoutSec) { Log 'stock restored'; return $true }
+  if (Wait-Healthy (Join-Path $StockDir 'sunshine.exe') $stockTimeout) { Log 'stock restored'; return $true }
   Log "ERROR stock service state $((Get-Svc $StockService).State) but serverinfo does not answer"
   return $false
 }
