@@ -104,9 +104,24 @@ noah/build/pc.sh verify <build-id>        # switch, check, measure, switch back
 noah/build/build-on-pc.sh <ref>           # same as pc.sh build
 ```
 
-`pc.sh` copies `noah/build/*.ps1` to `D:\sunshine-noah\bin` before each command,
-so the PC always runs this checkout's scripts, whatever ref it builds. Set
-`NOAH_AGENT=bench` (for example) to take locks under another agent's name.
+Before each command, `pc.sh` deploys the scripts to `D:\sunshine-noah\bin`. The PC
+runs these scripts whatever ref it builds, because the baseline tag has no
+`noah/build`. Several agents run `pc.sh` from their own checkouts, so the
+deployment is guarded:
+
+- It deploys the **committed** `noah/build/*.ps1` of the checkout's `HEAD`, taken
+  from git, not the working tree. It warns if there are uncommitted changes.
+- That commit must be on origin. Push first, or set `NOAH_SYNC_UNPUSHED=1` to test
+  a local commit.
+- The deployed commit is recorded in `D:\sunshine-noah\bin\SCRIPTS_COMMIT`.
+  - If the PC already has a newer commit (yours is its ancestor), `pc.sh` keeps
+    the PC's scripts and tells you to pull.
+  - If the two have diverged, it refuses unless `NOAH_SYNC_FORCE=1`.
+- So the PC's scripts always equal a pushed commit, and an older checkout cannot
+  replace newer scripts. A `pc.sh` from before this change copies blindly, so pull
+  `noah/build` before using it.
+
+Set `NOAH_AGENT=bench` (for example) to take locks under another agent's name.
 
 Build options (after the ref): `-BuildType RelWithDebInfo|Debug`, `-Tests` (also
 builds `test_sunshine.exe` in the build tree), `-Clean` (new build tree),

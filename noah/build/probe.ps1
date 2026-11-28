@@ -46,7 +46,8 @@ function Stat($xs) {
 }
 
 $log = Join-Path $StockConfig 'sunshine.log'
-$lines = @(Get-Content $log -ErrorAction SilentlyContinue)
+# Cast to [string]: Get-Content lines carry provider properties that ConvertTo-Json would dump.
+$lines = @(Get-Content $log -ErrorAction SilentlyContinue | ForEach-Object { [string]$_ })
 $version = $lines | Where-Object { $_ -match 'Sunshine version:' } | Select-Object -Last 1
 $encoders = @($lines | Where-Object { $_ -match 'Found (H\.264|HEVC|AV1) encoder:' })
 # The log belongs to this process if its first entry is not older than the process.

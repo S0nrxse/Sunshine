@@ -11,9 +11,14 @@
 #   pc.sh verify <build-id>         switch to a build, check it, switch back to stock
 #   pc.sh ps '<PowerShell>'         run raw PowerShell on the PC
 #
-# Every command except 'ps' syncs the scripts first, so the PC runs this checkout's
-# versions. Device names come from the daFleet inventory; override with
-# NOAH_PC_DEVICE / NOAH_PC_WSL. NOAH_AGENT sets the lock owner name (default: build).
+# Every command except 'ps' syncs the scripts first (see sync_scripts): it deploys
+# the *committed* noah/build/*.ps1 of this checkout's HEAD, only if that commit is
+# pushed to origin, and never replaces a newer deployed version. The deployed
+# commit is recorded in D:\sunshine-noah\bin\SCRIPTS_COMMIT.
+#   NOAH_SYNC_UNPUSHED=1  allow deploying a local commit that is not on origin yet
+#   NOAH_SYNC_FORCE=1     replace the PC's scripts even if they are not an ancestor
+# Device names come from the daFleet inventory; override with NOAH_PC_DEVICE /
+# NOAH_PC_WSL. NOAH_AGENT sets the lock owner name (default: build).
 set -euo pipefail
 
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
@@ -41,8 +46,44 @@ pc_script() {
 }
 
 sync_scripts() {
+  # Deploy committed scripts only, and never clobber a newer deployment: several
+  # agents run pc.sh from their own checkouts, at different commits.
+  local repo want have
+  repo=$(git -C "$here" rev-parse --show-toplevel)
+  want=$(git -C "$repo" log -1 --format=%H HEAD -- noah/build)
+  if ! git -C "$repo" diff --quiet HEAD -- noah/build || [ -n "$(git -C "$repo" ls-files --others --exclude-standard -- noah/build)" ]; then
+    echo "pc.sh: uncommitted noah/build changes are NOT deployed (deploying committed ${want:0:10})" >&2
+  fi
+  if [ -z "$(git -C "$repo" branch -r --contains "$want" 2>/dev/null)" ] && [ "${NOAH_SYNC_UNPUSHED:-0}" != 1 ]; then
+    git -C "$repo" fetch -q origin 2>/dev/null || true
+    if [ -z "$(git -C "$repo" branch -r --contains "$want" 2>/dev/null)" ]; then
+      echo "pc.sh: ${want:0:10} is not on origin; push it first (or NOAH_SYNC_UNPUSHED=1)" >&2
+      exit 3
+    fi
+  fi
+  have=$(pc_ps "if (Test-Path '$BIN\\SCRIPTS_COMMIT') { Get-Content '$BIN\\SCRIPTS_COMMIT' -TotalCount 1 }" | tr -d '\r' | head -1)
+  if [ "$have" = "$want" ]; then return 0; fi
+  if [ -n "$have" ]; then
+    git -C "$repo" cat-file -e "$have^{commit}" 2>/dev/null || git -C "$repo" fetch -q origin 2>/dev/null || true
+    if git -C "$repo" merge-base --is-ancestor "$want" "$have" 2>/dev/null; then
+      echo "pc.sh: the PC has newer scripts (${have:0:10}, this checkout ${want:0:10}); using the PC's. Pull to update." >&2
+      return 0
+    fi
+    if ! git -C "$repo" merge-base --is-ancestor "$have" "$want" 2>/dev/null && [ "${NOAH_SYNC_FORCE:-0}" != 1 ]; then
+      echo "pc.sh: the PC's scripts (${have:0:10}) are not an ancestor of ${want:0:10}; merge first (or NOAH_SYNC_FORCE=1)" >&2
+      exit 3
+    fi
+  fi
+  local tmp f
+  tmp=$(mktemp -d)
+  for f in $(git -C "$repo" ls-tree --name-only "$want" noah/build/ | grep '\.ps1$'); do
+    git -C "$repo" show "$want:$f" > "$tmp/$(basename "$f")"
+  done
+  printf '%s\n' "$want" > "$tmp/SCRIPTS_COMMIT"
   pc_ps "New-Item -ItemType Directory -Force '$BIN' | Out-Null" >/dev/null
-  scp -q -F "$FLEET_SSH_CONFIG" "$here"/*.ps1 "fleet-$PC_DEVICE:D:/sunshine-noah/bin/"
+  scp -q -F "$FLEET_SSH_CONFIG" "$tmp"/* "fleet-$PC_DEVICE:D:/sunshine-noah/bin/"
+  rm -rf "$tmp"
+  echo "pc.sh: deployed scripts ${want:0:10} (was ${have:-none})" >&2
 }
 
 wsl_serverinfo() {
@@ -52,7 +93,7 @@ wsl_serverinfo() {
 
 verify() {
   local id=${1:?usage: pc.sh verify <build-id>}
-  local held=0 rc=0
+  local held=0 rc=0 out
   cleanup() {
     if [ "$held" = 1 ]; then
       echo "== cleanup: back to stock, release lock"
@@ -68,16 +109,18 @@ verify() {
   echo "== switch to $id"
   pc_script switch.ps1 "$id" -NoLock -Agent "$AGENT"
   echo "== WSL serverinfo ($id)"
-  wsl_serverinfo | tee /dev/stderr | grep -q '<hostname>' || { echo "FAIL: no serverinfo XML from WSL"; rc=1; }
+  out=$(wsl_serverinfo || true); echo "$out"
+  grep -q '<hostname>' <<<"$out" || { echo "FAIL: no serverinfo XML from WSL"; rc=1; }
   echo
   echo "== probe $id (settle 60 s, sample 60 s)"
-  pc_script probe.ps1 -SettleSec 60 -SampleSec 60 | tee /dev/stderr | grep -Eq '"nvenc_hevc": +true' ||
-    { echo "FAIL: NVENC HEVC not found in encoder probe"; rc=1; }
+  out=$(pc_script probe.ps1 -SettleSec 60 -SampleSec 60 || true); echo "$out"
+  grep -Eq '"nvenc_hevc": +true' <<<"$out" || { echo "FAIL: NVENC HEVC not found in encoder probe"; rc=1; }
 
   echo "== switch to stock"
   pc_script switch.ps1 stock -NoLock -Agent "$AGENT"
   echo "== WSL serverinfo (stock)"
-  wsl_serverinfo | tee /dev/stderr | grep -q '<hostname>' || { echo "FAIL: stock serverinfo missing from WSL"; rc=1; }
+  out=$(wsl_serverinfo || true); echo "$out"
+  grep -q '<hostname>' <<<"$out" || { echo "FAIL: stock serverinfo missing from WSL"; rc=1; }
   echo
   echo "== probe stock, fresh start (settle 60 s, sample 60 s)"
   pc_script probe.ps1 -SettleSec 60 -SampleSec 60
