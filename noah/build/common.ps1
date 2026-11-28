@@ -87,9 +87,10 @@ function Enter-NoahLock {
   $deadline = (Get-Date).AddMinutes($WaitMinutes)
   $announced = $false
   while ($true) {
-    try {
-      # CreateDirectory succeeds if it exists, so use New-Item without -Force: it throws if present.
-      New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+    # New-Item without -Force fails if the directory exists, which makes this atomic.
+    # (CreateDirectory would succeed on an existing directory.)
+    $made = New-Item -ItemType Directory -Path $dir -ErrorAction SilentlyContinue
+    if ($made) {
       $lines = @(
         "agent: $Agent",
         "purpose: $Purpose",
@@ -99,7 +100,7 @@ function Enter-NoahLock {
       )
       Set-Content -Path (Join-Path $dir 'owner.txt') -Value $lines -Encoding ASCII
       return $true
-    } catch {
+    } else {
       if (Test-NoahLockStale $dir) {
         Write-Warning "lock '$Name' is stale; removing it"
         Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
@@ -137,25 +138,55 @@ function Assert-NoahLockHeld {
   if ($owner['agent'] -ne $Agent) { throw "lock '$Name' is held by '$($owner['agent'])', not '$Agent'" }
 }
 
-function Invoke-Msys2 {
+function New-Msys2Script {
   <#
-    Run a bash command in the MSYS2 UCRT64 environment. Streams output.
-    Throws on non-zero exit unless -AllowFail. Returns the exit code.
+    Write a bash script to D:\sunshine-noah\tmp (LF line endings) and return its
+    MSYS path. Scripts go through a file because PowerShell 5.1 does not escape
+    embedded double quotes when it passes arguments to native programs.
   #>
-  param([Parameter(Mandatory)][string]$Command, [switch]$AllowFail)
-  $bash = Join-Path $NoahMsys2 'usr\bin\bash.exe'
+  param([Parameter(Mandatory)][string]$Command)
+  $dir = Join-Path $NoahRoot 'tmp'
+  if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
+  $file = Join-Path $dir ('cmd-{0}.sh' -f [guid]::NewGuid().ToString('N'))
+  [IO.File]::WriteAllText($file, (($Command -replace "`r`n", "`n") + "`n"), (New-Object Text.UTF8Encoding($false)))
   $env:MSYSTEM = 'UCRT64'
   $env:CHERE_INVOKING = '1'
   $env:MSYS2_PATH_TYPE = 'minimal'
   # OpenSSH sets HOME=C:\Users\<user>; MSYS2 would use it verbatim. Let it pick /home/<user>.
   Remove-Item Env:HOME -ErrorAction SilentlyContinue
-  # Out-Host keeps bash output off the pipeline. Do not add 2>&1: under
-  # $ErrorActionPreference = 'Stop', PowerShell 5.1 turns redirected native
-  # stderr lines into terminating errors.
-  & $bash -lc $Command | Out-Host
-  $code = $LASTEXITCODE
-  if ($code -ne 0 -and -not $AllowFail) { throw "msys2 command failed ($code): $Command" }
+  return @{ Win = $file; Msys = ('/' + $file.Substring(0, 1).ToLower() + ($file.Substring(2) -replace '\\', '/')) }
+}
+
+function Invoke-Msys2 {
+  <#
+    Run bash commands in the MSYS2 UCRT64 environment. Streams output.
+    Throws on non-zero exit unless -AllowFail. Returns the exit code.
+  #>
+  param([Parameter(Mandatory)][string]$Command, [switch]$AllowFail)
+  $bash = Join-Path $NoahMsys2 'usr\bin\bash.exe'
+  $s = New-Msys2Script $Command
+  try {
+    # Out-Host keeps bash output off the pipeline. Do not add 2>&1: under
+    # $ErrorActionPreference = 'Stop', PowerShell 5.1 turns redirected native
+    # stderr lines into terminating errors.
+    & $bash -l $s.Msys | Out-Host
+    $code = $LASTEXITCODE
+  } finally { Remove-Item $s.Win -ErrorAction SilentlyContinue }
+  if ($code -ne 0 -and -not $AllowFail) { throw "msys2 command failed ($code): $(($Command -split "`n" | Where-Object { $_ -and $_ -notmatch '^(set|export) ' } | Select-Object -First 1))" }
   return $code
+}
+
+function Get-Msys2Output {
+  <# Run bash commands in MSYS2 UCRT64 and return stdout as one trimmed string. #>
+  param([Parameter(Mandatory)][string]$Command)
+  $bash = Join-Path $NoahMsys2 'usr\bin\bash.exe'
+  $s = New-Msys2Script $Command
+  try {
+    $out = & $bash -l $s.Msys
+    $code = $LASTEXITCODE
+  } finally { Remove-Item $s.Win -ErrorAction SilentlyContinue }
+  if ($code -ne 0) { throw "msys2 command failed ($code): $Command" }
+  return (($out | ForEach-Object { "$_" }) -join "`n").Trim()
 }
 
 function Remove-NoahBuildDir {

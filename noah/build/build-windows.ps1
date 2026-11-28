@@ -50,7 +50,8 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\common.ps1"
 
 $src = Join-Path $NoahRoot 'src'
-$buildTree = Join-Path $NoahRoot ('cmake-build-' + $BuildType.ToLower())
+# Separate trees for -Tests, so alternating agents do not flip BUILD_TESTS and reconfigure.
+$buildTree = Join-Path $NoahRoot ('cmake-build-' + $BuildType.ToLower() + $(if ($Tests) { '-tests' } else { '' }))
 $bash = Join-Path $NoahMsys2 'usr\bin\bash.exe'
 if (-not (Test-Path $bash)) { throw "MSYS2 not found at $NoahMsys2; run setup-toolchain.ps1" }
 if (-not (Test-Path (Join-Path $NodeDir 'node.exe'))) { throw "Node.js not found at $NodeDir; run setup-toolchain.ps1" }
@@ -58,14 +59,13 @@ if (-not (Test-Path (Join-Path $NodeDir 'node.exe'))) { throw "Node.js not found
 function ConvertTo-MsysPath([string]$p) { return '/' + $p.Substring(0, 1).ToLower() + ($p.Substring(2) -replace '\\', '/') }
 function ConvertTo-CmakePath([string]$p) { return ($p -replace '\\', '/') }
 
-function Get-Msys2Output {
-  <# Run a bash command and return its stdout as a trimmed string. #>
-  param([Parameter(Mandatory)][string]$Command)
-  $env:MSYSTEM = 'UCRT64'; $env:CHERE_INVOKING = '1'; $env:MSYS2_PATH_TYPE = 'minimal'
-  Remove-Item Env:HOME -ErrorAction SilentlyContinue
-  $out = & $bash -lc $Command
-  if ($LASTEXITCODE -ne 0) { throw "msys2 command failed ($LASTEXITCODE): $Command" }
-  return (($out | ForEach-Object { "$_" }) -join "`n").Trim()
+# Deterministic PE timestamps: 'strip' (binutils) stamps the install copy with the
+# current time unless SOURCE_DATE_EPOCH is set. Derive it from the pinned version
+# (YYYY.MDD.HHMMSS, UTC) so identical code installs byte-identical binaries.
+$sourceDateEpoch = 0
+if ($Version -match '^(\d{4})\.(\d{1,2})(\d{2})\.(\d{2})(\d{2})(\d{2})$') {
+  $d = New-Object DateTime ([int]$Matches[1]), ([int]$Matches[2]), ([int]$Matches[3]), ([int]$Matches[4]), ([int]$Matches[5]), ([int]$Matches[6]), ([DateTimeKind]::Utc)
+  $sourceDateEpoch = [int64]($d - (New-Object DateTime 1970, 1, 1, 0, 0, 0, ([DateTimeKind]::Utc))).TotalSeconds
 }
 
 $msysSrc = ConvertTo-MsysPath $src
@@ -75,6 +75,7 @@ $envPrelude = @"
 set -euo pipefail
 export PATH="$(ConvertTo-MsysPath $NodeDir):`$PATH"
 export CCACHE_DIR=/d/sunshine-noah/ccache CCACHE_BASEDIR=D:/sunshine-noah CCACHE_MAXSIZE=25G CCACHE_COMPILERCHECK=content
+export CPM_SOURCE_CACHE=D:/sunshine-noah/cpm-cache SOURCE_DATE_EPOCH=$sourceDateEpoch
 export BRANCH=noah BUILD_VERSION='$Version' COMMIT=noah-build
 $(if ($NoCcache) { 'export CCACHE_DISABLE=1' })
 "@
@@ -159,6 +160,8 @@ if [ -n "`$dirty" ]; then echo "source tree not clean after checkout:"; echo "`$
     "-DBUILD_TESTS=$(if ($Tests) { 'ON' } else { 'OFF' })",
     '-DBUILD_WERROR=OFF',
     '-DSUNSHINE_ASSETS_DIR=assets',
+    # No MSI: skip WiX, which needs a .NET SDK (the PC has only the runtime).
+    '-DDOTNET_EXECUTABLE=OFF',
     '-DCMAKE_C_COMPILER_LAUNCHER=ccache',
     '-DCMAKE_CXX_COMPILER_LAUNCHER=ccache',
     "-DNPM=$npm"
@@ -212,7 +215,7 @@ done
 # Verify: every import resolves with MSYS2 off PATH.
 bad=0
 for exe in sunshine.exe tools/*.exe; do
-  out=`$(cd "`$(dirname "`$exe")" && PATH=/c/Windows/System32:/c/Windows ldd "`$(basename "`$exe")")
+  out=`$(cd "`$(dirname "`$exe")" && PATH=/c/Windows/System32:/c/Windows /usr/bin/ldd "`$(basename "`$exe")")
   if echo "`$out" | grep -Eq 'not found|=> /(ucrt64|usr)/|\?\?\?'; then echo "unresolved imports in `$exe:"; echo "`$out"; bad=1; fi
 done
 exit `$bad
