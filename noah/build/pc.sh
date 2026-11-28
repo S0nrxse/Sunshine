@@ -33,7 +33,10 @@ psq() { local s=${1//\'/\'\'}; printf "'%s'" "$s"; }
 
 # Run PowerShell on the PC; propagate the last native exit code.
 pc_ps() {
-  fleet ssh "$PC_DEVICE" -- "$1; exit \$LASTEXITCODE" 2> >(grep -v '^Synced managed public-key' >&2)
+  # fleet prints a sync banner on stdout; sed (always exit 0) drops it, so with
+  # pipefail the pipeline's status is fleet's.
+  fleet ssh "$PC_DEVICE" -- "$1; exit \$LASTEXITCODE" 2> >(sed '/^Synced managed public-key/d' >&2) |
+    sed -u '/^Synced managed public-key/d'
 }
 
 # Run one of the bin\*.ps1 scripts with quoted arguments.
