@@ -81,10 +81,10 @@ The fork, with its features enabled, against the baseline:
 
 | Area | Target |
 | --- | --- |
-| P0, P1 (clean) | No regression. Delivered fps ≥ baseline -0.5%. Delivered bitrate ≥ 98% of requested. Host latency median ≤ baseline +0.3 ms. No extra stalls. |
+| P0, P1 (clean) | No regression. Delivered fps ≥ baseline -0.5%. Delivered bitrate ≥ 98% of the baseline's delivered bitrate on the same profile. Upstream encodes about 75% of the requested 20 Mbps (14,988 kbps) after FEC and overhead. Host latency median ≤ baseline +0.3 ms. No extra stalls. |
 | P2 | Stall ms/min at least 30% lower. Delivered fps ≥ baseline. |
 | P3, P5 | Stall ms/min and unrecoverable frame loss each at least 50% lower. |
-| P4 | p95 excess RTT during the drop at most 50% of baseline. Stall ms/min at least 50% lower. Back to ≥ 90% of requested bitrate within 5 s after capacity returns. |
+| P4 | p95 excess RTT during the drop at most 50% of baseline. Stall ms/min at least 50% lower. Back to ≥ 90% of the baseline's clean (P1) delivered bitrate within 5 s after capacity returns. |
 | Stability | In a steady profile, no more than 1 bitrate change per 2 s, and no limit cycles. |
 | CPU | Average ≤ baseline +0.5 percentage points (of the whole machine). |
 | RAM | Private working set ≤ baseline +10 MB. Soak growth < 5 MB per 30 min. |
