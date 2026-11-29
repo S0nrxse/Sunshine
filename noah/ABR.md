@@ -98,6 +98,10 @@ u8  multiFecBlockCount
   patched with `noah/patches/enet-win32-qpc-clock.patch`: `QueryPerformanceCounter()` milliseconds, still a
   wrapping `enet_uint32` with the same base (`enet_time_set()`). The submodule stays pristine; see
   `noah/patches/README.md`. Linux is unchanged (`unix.c` already has a millisecond clock).
+  - **This is a fork-wide change, not part of `abr_enabled`.** It affects every Windows build of the fork,
+    including one run with ABR disabled, because ENet's timers (retransmission, timeouts, waits) all use this
+    clock. CMake option `SUNSHINE_NOAH_ENET_QPC` (default `ON`) controls it; `-DSUNSHINE_NOAH_ENET_QPC=OFF` builds
+    ENet exactly as upstream. The benchmark baseline arm is the upstream tag, so it is unaffected either way.
 - **Other ENet timing on Windows with the millisecond clock.** All of it now behaves as ENet already does on Linux
   and on the clients:
   - Every duration ENet measures (time since send, timeouts, `enet_host_service()` waits) used to jump in 15.6 ms
@@ -212,6 +216,10 @@ The result is never below `W × 0.5` or the floor.
     when the following packets arrive, batched for up to 100 ms by the client (moonlight-common-c flushes FEC
     status with its 100 ms periodic ping), sent back over the path, and consumed on the next tick. `srtt` is
     still inflated right after a drain, which lengthens the hangover when it matters.
+  - The bitrate controller uses the same attribution. While the filtered or the raw RTT shows the queue, all
+    loss counts (it is the congestion signal). Once neither does, its loss conditions (`loss_severe`, `loss_only`,
+    the clean check) see only random loss. Loss still reported from a drained queue can therefore no longer cut
+    the bitrate a second time, nor delay the ramp until the 500 ms window clears.
   - Before this, the envelope took the 500 ms loss ratio on the first tick without queueing. That window still
     held the congestion loss, so every queue drain raised FEC to 40% (S4: 50.4 s) and held video at 86% of `B_max`
     for 17 s.
@@ -233,8 +241,14 @@ The result is never below `W × 0.5` or the floor.
   an increase, then at most every 5 s, to the target. During a loss episode never below what the peak random loss
   of the last 10 s needs, so FEC does not dip between the bursts of sustained loss and re-raise.
 - The session starts at `fec_percentage` and keeps it for 10 s.
-- With an encoder that cannot change bitrate, `B` stays at `B_max`. FEC is then capped where
-  `B × (1 + F) ≤ W_max`, so it stays ≤ `fec_percentage`.
+- **At the bitrate floor** the encoder cannot go lower, so FEC is capped where `abr_min_kbps × (1 + F) ≤ W`: video
+  plus FEC never exceeds the wire budget (before, FEC raised by loss stayed and the floor overshot `W`).
+- **With a fixed encoder bitrate** (`B_fixed`), FEC is capped where `B_fixed × (1 + F) ≤ W_max`, and the controller
+  reports `B_fixed`. `B_fixed` is the bitrate the encoder really runs at (`encoder_link_t::applied_kbps`):
+  - the initial bitrate, `B_max`, when the encoder never supported live changes;
+  - the creation bitrate again, if a change failed after earlier successes and the encoder took the creation
+    bitrate back;
+  - otherwise the last bitrate a change applied.
 
 ### Send pacing (`noah_pacing_mbps`)
 
@@ -275,6 +289,27 @@ attribution and release (`noah/fectune`, same simulator and seeds):
 
 The P4 queue p95 differs from the earlier table (median 40 ms) because the drop lengths here start at 2 s, where
 the first overflow dominates the p95.
+
+After the review fixes (`noah/review-fixes`: bitrate-side loss attribution, FEC capped at the floor), same report:
+
+| Scenario | `noah/main` (fectune) | `noah/review-fixes` |
+| --- | --- | --- |
+| P2-like, seed 7 | 0.16 changes/s, min 59% | identical |
+| P3-like, seed 11 | 0.34 changes/s, min 10 405 kbps (69%) | 0.33 changes/s, min 7 550 kbps (50%), mean 12 688 kbps |
+| P2-like, 20 seeds | changes/s median 0.35 (max 0.44); min bitrate median 11 446, worst 8 897 kbps; mean 13 746 kbps | identical |
+| P3-like, 20 seeds | changes/s median 0.60 (max 0.86); min bitrate median 5 163, worst 2 000 kbps; mean 10 715 kbps; FEC 37.0% | changes/s median 0.55 (max 0.86); min bitrate median 5 664, worst 2 308 kbps; mean 11 228 kbps; FEC 37.0% |
+| Stable 12 Mbps | 0.62 changes/s | 0.63 changes/s |
+| P4, 65 runs | video ≥ 90%: median 2.3 s, max 4.7 s; queue p95 median 75 ms | identical |
+| S4 with ENet acknowledgements, 5 seeds | video and wire ≥ 90% after 4.1 s | after 3.6 s (the ramp no longer waits for drained-queue loss to leave the window) |
+| FEC reaction (12% loss), single burst | 300 ms; back to 10% after 5.1 s | identical |
+
+- **Seed 11's P3 minimum is one chance event.** The runs diverge from 17 s on: one clean tick comes earlier because
+  drained-queue loss no longer counts. The lower minimum is then a single `delay` cut at 34.8 s, when two of P3's
+  delay spikes fell on consecutive ticks (`q` 66 ms). In the `noah/main` run the same spikes caused no cut. Over 20
+  seeds P3 is better on every measure, and P2 is unchanged.
+- **The single-seed P3 row was optimistic.** Across 20 seeds the median minimum bitrate is 34-38% of `B_max`, and the
+  worst seed reaches the floor (also on `noah/main`). That is P3's delay-spike behavior, recorded here rather than
+  tuned.
 
 | Scenario | Result |
 | --- | --- |
@@ -317,12 +352,21 @@ Hooks in upstream files (all inactive unless `abr_enabled` or `noah_pacing_mbps`
   the VBV keeps holding the same number of frames.
 - It sets `resetEncoder = 0` and `forceIDR = 0`, and runs on the encode thread between frames (encode is
   synchronous, so nothing is in flight).
-- On failure it logs, marks the link unsupported, and the controller falls back to a fixed bitrate.
+- `supports_live_bitrate()` (and `set_bitrate()`) require `NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE`, queried when
+  the encoder is created.
+- On failure it logs and keeps the saved configuration. `abr::apply_encoder_target()` then decides:
+  - if no change ever succeeded, the encoder cannot change its bitrate live, and the link is fixed at the initial
+    bitrate;
+  - otherwise it retries after 15, 30 and 60 frames. After the fourth failure in a row it sets the creation bitrate
+    back and fixes the link at whatever the encoder confirmed. Before, any failure latched the link and the
+    controller reported `B_max` while the encoder could stay at, for example, 8 Mbps.
 - It compiles against NVENC SDK 11.0, 12.0 and 13.0 headers. SDK 11 has no `reserved` field in
   `NV_ENC_RECONFIGURE_PARAMS`, so the code does not name that field.
 
 Threads:
-- Control thread: feedback, tick, ENet ping, CSV.
+- Control thread: feedback, tick, ENet ping, and formatting each CSV row, which it queues without blocking.
+- Metrics writer thread (one per session, `abr::metrics_writer_t`): opens the file, writes the rows and flushes.
+  A bounded queue (1024 rows) sits between the two; rows are dropped and counted when it is full.
 - Video send thread: atomics only (FEC load, sent counters).
 - Encode thread: atomics only (target and applied values).
 
@@ -333,7 +377,7 @@ abr_enabled = enabled
 abr_min_kbps = 3000          # floor, default 2000
 abr_fec_min = 10             # -1 (default) = fec_percentage
 abr_fec_max = 40             # -1 (default) = fec_percentage
-abr_metrics_path = abr-metrics   # dir (one file per session) or *.csv; relative = config dir
+abr_metrics_path = abr-metrics   # dir, or name.csv -> name_<session>_<ms>.csv; one file per session; relative = config dir
 noah_pacing_mbps = 0         # e.g. 100-200 to try pacing
 ```
 
@@ -341,6 +385,9 @@ These are the suggested starting values for the owner's 20 Mbps setup. `fec_perc
 the wire ceiling.
 
 ### Metrics CSV columns
+
+Every session writes its own file, at most 64 MiB (about 12 h). An existing path that is not a regular file is
+refused.
 
 One row per tick:
 - `t_ms`, time since the first tick.
