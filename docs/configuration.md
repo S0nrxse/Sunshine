@@ -2163,9 +2163,12 @@ supported on the current platform.
         <td>Description</td>
         <td colspan="2">
             Sunshine-NOAH: write one CSV row per adaptive bitrate controller tick (every 100 ms): time,
-            feedback, loss, RTT and queueing-delay signals, decision, bitrate and FEC. A path ending in `.csv`
-            is appended to; any other path is a directory that gets one `abr_<session>_<time>.csv` file per
-            session. Relative paths are under the configuration directory. Empty disables metrics.
+            feedback, loss, RTT and queueing-delay signals, decision, bitrate and FEC. Every session gets its own
+            file: a path ending in `.csv` is a name pattern (`run.csv` becomes `run_<session>_<time>.csv` in the
+            same directory); any other path is a directory that gets `abr_<session>_<time>.csv`. A file stops
+            growing at 64 MiB, and an existing path that is not a regular file is refused. Rows are written by a
+            background thread and dropped (and counted in the log) if it falls behind. Relative paths are under
+            the configuration directory. Empty disables metrics.
             @note{Only used when [abr_enabled](#abr_enabled) is enabled.}
         </td>
     </tr>

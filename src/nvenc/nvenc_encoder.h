@@ -80,6 +80,15 @@ namespace nvenc {
     virtual bool set_bitrate(std::uint32_t bitrate_kbps) {
       return false;
     }
+
+    /**
+     * @brief Whether `set_bitrate()` is supported by the current encoder.
+     *
+     * @return `true` if the encoder reported dynamic bitrate changes.
+     */
+    virtual bool supports_bitrate_change() const {
+      return false;
+    }
   };
 
 }  // namespace nvenc

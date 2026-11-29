@@ -4,6 +4,7 @@
  */
 // standard includes
 #include <algorithm>
+#include <limits>
 
 // local includes
 #include "abr_feedback.h"
@@ -30,17 +31,6 @@ namespace abr {
     std::uint32_t read_be32(const unsigned char *p) {
       return (static_cast<std::uint32_t>(p[0]) << 24) | (static_cast<std::uint32_t>(p[1]) << 16) |
              (static_cast<std::uint32_t>(p[2]) << 8) | static_cast<std::uint32_t>(p[3]);
-    }
-
-    /**
-     * @brief Read a little-endian 32-bit value.
-     *
-     * @param p Pointer to four bytes.
-     * @return Decoded value.
-     */
-    std::uint32_t read_le32(const unsigned char *p) {
-      return (static_cast<std::uint32_t>(p[3]) << 24) | (static_cast<std::uint32_t>(p[2]) << 16) |
-             (static_cast<std::uint32_t>(p[1]) << 8) | static_cast<std::uint32_t>(p[0]);
     }
   }  // namespace
 
@@ -78,17 +68,16 @@ namespace abr {
     return status;
   }
 
-  std::optional<std::pair<std::uint32_t, std::uint32_t>> parse_rfi_request(std::string_view payload) {
-    if (payload.size() < 12) {
-      return std::nullopt;
-    }
-
-    const auto *p = reinterpret_cast<const unsigned char *>(payload.data());
-    return std::make_pair(read_le32(p), read_le32(p + 8));
+  void add_saturating(std::uint32_t &counter, std::uint32_t value) {
+    counter = value > std::numeric_limits<std::uint32_t>::max() - counter ? std::numeric_limits<std::uint32_t>::max() : counter + value;
   }
 
   void feedback_accumulator_t::add_fec_status(const frame_fec_status_t &status) {
-    packets_lost_ += status.lost_packets();
+    // The client decides how many reports it sends; a tick never has more real lossy blocks
+    if (blocks_reported_ >= max_fec_reports_per_tick) {
+      return;
+    }
+    add_saturating(packets_lost_, status.lost_packets());
     ++blocks_reported_;
     if (status.unrecoverable()) {
       ++blocks_unrecoverable_;
@@ -96,11 +85,11 @@ namespace abr {
   }
 
   void feedback_accumulator_t::add_rfi_request() {
-    ++rfi_requests_;
+    add_saturating(rfi_requests_, 1);
   }
 
   void feedback_accumulator_t::add_idr_request() {
-    ++idr_requests_;
+    add_saturating(idr_requests_, 1);
   }
 
   void feedback_accumulator_t::drain_into(tick_input_t &input) {
@@ -146,7 +135,7 @@ namespace abr {
     return static_cast<std::uint32_t>(std::clamp<std::int64_t>(sample, 1, 60'000));
   }
 
-  std::size_t pacing_packets_per_ms(int pacing_mbps, int wire_ceiling_kbps, std::size_t blocksize) {
+  std::size_t pacing_packets_per_ms(int pacing_mbps, std::int64_t wire_ceiling_kbps, std::size_t blocksize) {
     const std::uint64_t bits_per_packet = std::max<std::uint64_t>(1, static_cast<std::uint64_t>(blocksize) * 8);
 
     std::uint64_t bits_per_ms;
@@ -154,7 +143,8 @@ namespace abr {
       // Upstream: around 80% of 1 Gbps
       bits_per_ms = 1'000'000'000ull * 80 / 100 / 1000;
     } else {
-      bits_per_ms = std::max<std::uint64_t>(static_cast<std::uint64_t>(pacing_mbps) * 1000, 2ull * std::max(wire_ceiling_kbps, 0));
+      // 1 kbps is 1 bit per ms; the ceiling is client-derived, so stay in 64 bits
+      bits_per_ms = std::max<std::uint64_t>(static_cast<std::uint64_t>(pacing_mbps) * 1000, 2ull * static_cast<std::uint64_t>(std::max<std::int64_t>(wire_ceiling_kbps, 0)));
     }
 
     return static_cast<std::size_t>(std::max<std::uint64_t>(1, bits_per_ms / bits_per_packet));

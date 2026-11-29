@@ -79,17 +79,26 @@ namespace abr {
   std::optional<frame_fec_status_t> parse_frame_fec_status(std::string_view payload);
 
   /**
-   * @brief Decode the frame range of an invalidate-reference-frames request.
+   * @brief Add without wrapping past the 32-bit maximum.
    *
-   * The payload is `SS_RFI_REQUEST`: little-endian first frame, reserved, last frame.
-   *
-   * @param payload Control message payload.
-   * @return First and last frame, or `std::nullopt` if the payload is too short.
+   * @param counter Counter to increase.
+   * @param value Amount.
    */
-  std::optional<std::pair<std::uint32_t, std::uint32_t>> parse_rfi_request(std::string_view payload);
+  void add_saturating(std::uint32_t &counter, std::uint32_t value);
+
+  /**
+   * @brief Most FEC status reports counted per controller tick.
+   *
+   * The client reports only blocks that needed recovery or were dropped: at most a few FEC
+   * blocks per frame, a few frames per 100 ms tick. Further reports in the same tick are
+   * ignored, so a misbehaving client cannot inflate the counters.
+   */
+  constexpr std::uint32_t max_fec_reports_per_tick = 1024;
 
   /**
    * @brief Collects feedback between controller ticks.
+   *
+   * Counters saturate instead of wrapping.
    *
    * Used from a single thread (the control-stream thread).
    */
@@ -176,6 +185,6 @@ namespace abr {
    * @param blocksize Bytes per video packet on the wire.
    * @return Packets per millisecond, at least 1.
    */
-  std::size_t pacing_packets_per_ms(int pacing_mbps, int wire_ceiling_kbps, std::size_t blocksize);
+  std::size_t pacing_packets_per_ms(int pacing_mbps, std::int64_t wire_ceiling_kbps, std::size_t blocksize);
 
 }  // namespace abr

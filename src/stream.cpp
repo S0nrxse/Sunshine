@@ -1790,7 +1790,8 @@ namespace stream {
 
         // Sunshine-NOAH: optional slower pacing that spreads each frame over time
         if (config::stream.noah_pacing_mbps > 0) {
-          const auto wire_ceiling_kbps = session->config.monitor.bitrate * (100 + config::stream.fec_percentage) / 100;
+          // In 64 bits: the bitrate comes from the client
+          const auto wire_ceiling_kbps = static_cast<std::int64_t>(session->config.monitor.bitrate) * (100 + config::stream.fec_percentage) / 100;
           ratecontrol_packets_in_1ms = abr::pacing_packets_per_ms(config::stream.noah_pacing_mbps, wire_ceiling_kbps, blocksize);
           send_batch_size = std::min(send_batch_size, ratecontrol_packets_in_1ms);
         }

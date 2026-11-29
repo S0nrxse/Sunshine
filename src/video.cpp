@@ -601,10 +601,10 @@ namespace video {
     /**
      * @brief Whether NVENC can change the bitrate without being recreated.
      *
-     * @return `true` when an NVENC encoder is available.
+     * @return `true` when the NVENC encoder reports `NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE`.
      */
     bool supports_live_bitrate() const override {
-      return device && device->nvenc;
+      return device && device->nvenc && device->nvenc->supports_bitrate_change();
     }
 
     /**
@@ -2465,7 +2465,9 @@ namespace video {
 
     // Sunshine-NOAH ABR: bitrate targets from the control thread, applied between frames
     std::shared_ptr<abr::encoder_link_t> abr_link;
-    int abr_bitrate_kbps = config.bitrate;
+    abr::apply_state_t abr_apply_state;
+    const int abr_initial_kbps = config.bitrate;
+    int abr_bitrate_kbps = abr_initial_kbps;
     if (config::stream.abr_enabled) {
       abr_link = mail->event<std::shared_ptr<abr::encoder_link_t>>(mail::abr_link)->view(0ms);
       if (abr_link && !session->supports_live_bitrate() && !abr_link->unsupported.exchange(true)) {
@@ -2504,13 +2506,15 @@ namespace video {
 
       if (abr_link) {
         const auto previous_kbps = abr_bitrate_kbps;
-        const auto result = abr::apply_encoder_target(*abr_link, abr_bitrate_kbps, [&session](int kbps) {
+        const auto result = abr::apply_encoder_target(*abr_link, abr_apply_state, abr_bitrate_kbps, abr_initial_kbps, [&session](int kbps) {
           return session->set_bitrate(kbps);
         });
         if (result == abr::apply_result_e::applied) {
           BOOST_LOG(debug) << "ABR: encoder bitrate "sv << previous_kbps << " -> "sv << abr_bitrate_kbps << " kbps"sv;
+        } else if (result == abr::apply_result_e::retrying) {
+          BOOST_LOG(warning) << "ABR: encoder "sv << encoder.name << " rejected a live bitrate change; retrying, bitrate stays at "sv << abr_bitrate_kbps << " kbps for now"sv;
         } else if (result == abr::apply_result_e::unsupported) {
-          BOOST_LOG(info) << "ABR: encoder "sv << encoder.name << " rejected a live bitrate change; bitrate stays at "sv << abr_bitrate_kbps << " kbps"sv;
+          BOOST_LOG(info) << "ABR: encoder "sv << encoder.name << " rejected a live bitrate change; bitrate fixed at "sv << abr_bitrate_kbps << " kbps"sv;
         }
       }
 

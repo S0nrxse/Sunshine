@@ -6,12 +6,15 @@
 
 // standard includes
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
-#include <fstream>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 
 // local includes
 #include "abr_controller.h"
@@ -21,9 +24,19 @@
 namespace abr {
 
   /**
+   * @brief Largest session bitrate the controller accepts, in kbps.
+   *
+   * The session bitrate comes from the client. 1 Gbps is above what any encoder Sunshine
+   * drives accepts, and keeps every product the controller and the pacing compute
+   * (bitrate x (100 + FEC), bitrate x 1000) far inside 32-bit range.
+   */
+  constexpr int max_session_bitrate_kbps = 1'000'000;
+
+  /**
    * @brief Build controller parameters for a session.
    *
-   * @param session_bitrate_kbps Encoder bitrate upstream Sunshine chose for the session.
+   * @param session_bitrate_kbps Encoder bitrate upstream Sunshine chose for the session, clamped
+   *        to [1, `max_session_bitrate_kbps`].
    * @param min_kbps Configured `abr_min_kbps`.
    * @param fec_configured Configured `fec_percentage`.
    * @param fec_min Configured `abr_fec_min`, or a negative value to use `fec_configured`.
@@ -35,8 +48,9 @@ namespace abr {
   /**
    * @brief Resolve the per-session metrics CSV file.
    *
-   * A path ending in `.csv` names the file itself (appended to). Any other path is a
-   * directory that receives one `abr_<session>_<unix ms>.csv` file per session.
+   * Every session gets its own file. A path ending in `.csv` is a name pattern:
+   * `dir/name.csv` becomes `dir/name_<session>_<unix ms>.csv`. Any other path is a directory
+   * that receives `abr_<session>_<unix ms>.csv`.
    *
    * @param metrics_path Configured `abr_metrics_path`.
    * @param session_id Launch session ID.
@@ -44,6 +58,74 @@ namespace abr {
    * @return File path, or an empty string if metrics are disabled.
    */
   std::string metrics_file_path(const std::string &metrics_path, std::uint32_t session_id, std::int64_t unix_ms);
+
+  /**
+   * @brief Writes metrics CSV rows on its own thread.
+   *
+   * `push()` never blocks on I/O: it appends to a bounded queue under a short lock and
+   * drops the row (counting it) when the queue is full. The writer thread opens the file,
+   * writes the header to an empty file, appends rows and flushes after each batch.
+   *
+   * The file is refused if the path exists and is not a regular file (a directory, device,
+   * FIFO, or a link to one). Writing stops once the file reaches `max_bytes`; later rows are
+   * counted as dropped.
+   */
+  class metrics_writer_t {
+  public:
+    static constexpr std::size_t default_queue_rows = 1024;  ///< About 100 s of ticks.
+    static constexpr std::uint64_t default_max_bytes = 64ull << 20;  ///< About 12 h of ticks.
+
+    /**
+     * @brief Start the writer thread for a file.
+     *
+     * @param path File to write.
+     * @param queue_rows Rows the queue holds before `push()` drops.
+     * @param max_bytes Size cap of the file.
+     */
+    explicit metrics_writer_t(std::string path, std::size_t queue_rows = default_queue_rows, std::uint64_t max_bytes = default_max_bytes);
+
+    /**
+     * @brief Write the queued rows, stop the thread and log the dropped count.
+     */
+    ~metrics_writer_t();
+
+    metrics_writer_t(const metrics_writer_t &) = delete;
+    metrics_writer_t &operator=(const metrics_writer_t &) = delete;
+
+    /**
+     * @brief Queue one row (without a newline).
+     *
+     * @param row CSV row.
+     * @return `false` if the row was dropped.
+     */
+    bool push(std::string row);
+
+    /**
+     * @brief Rows dropped so far (queue full, file at its cap, or the file could not be opened).
+     *
+     * @return Dropped rows.
+     */
+    std::uint64_t dropped() const {
+      return dropped_.load(std::memory_order_relaxed);
+    }
+
+  private:
+    /**
+     * @brief Writer thread body.
+     */
+    void run();
+
+    const std::string path_;  ///< File path.
+    const std::size_t queue_rows_;  ///< Queue capacity.
+    const std::uint64_t max_bytes_;  ///< File size cap.
+    std::mutex mutex_;  ///< Guards `queue_` and `stop_`.
+    std::condition_variable cv_;  ///< Wakes the writer.
+    std::deque<std::string> queue_;  ///< Rows waiting to be written.
+    bool stop_ = false;  ///< Set by the destructor.
+    bool failed_ = false;  ///< Set by the writer when the file is unusable (rows are then dropped).
+    std::atomic<std::uint64_t> dropped_ {0};  ///< Dropped rows.
+    std::thread thread_;  ///< Writer thread.
+  };
 
   /**
    * @brief ABR runtime state of one stream session.
@@ -141,11 +223,6 @@ namespace abr {
 
   private:
     /**
-     * @brief Open the metrics file on first use.
-     */
-    void open_metrics();
-
-    /**
      * @brief Log bitrate and FEC changes at info level, at most once per second.
      *
      * @param now_ms Monotonic time.
@@ -167,9 +244,7 @@ namespace abr {
     std::int64_t start_ms_ = 0;  ///< Time of the first tick.
     std::int64_t next_tick_ms_ = 0;  ///< Time of the next tick.
 
-    std::ofstream metrics_;  ///< Metrics file.
-    bool metrics_opened_ = false;  ///< Whether opening the metrics file was attempted.
-    std::int64_t last_flush_ms_ = 0;  ///< Last metrics flush.
+    std::unique_ptr<metrics_writer_t> metrics_;  ///< Metrics writer, or null when metrics are disabled.
 
     std::int64_t last_log_ms_ = -1;  ///< Last change log.
     int logged_bitrate_ = 0;  ///< Bitrate in the last change log.

@@ -7,6 +7,7 @@
 #include <chrono>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <system_error>
 
 // local includes
@@ -17,7 +18,7 @@ namespace abr {
 
   params_t make_params(int session_bitrate_kbps, int min_kbps, int fec_configured, int fec_min, int fec_max) {
     params_t params;
-    params.max_bitrate_kbps = std::max(session_bitrate_kbps, 1);
+    params.max_bitrate_kbps = std::clamp(session_bitrate_kbps, 1, max_session_bitrate_kbps);
     params.min_bitrate_kbps = std::clamp(min_kbps, 1, params.max_bitrate_kbps);
     params.fec_configured = std::clamp(fec_configured, 0, 255);
     params.fec_min = fec_min < 0 ? params.fec_configured : std::clamp(fec_min, 0, 255);
@@ -35,9 +36,110 @@ namespace abr {
 
     const std::filesystem::path path {metrics_path};
     if (path.extension() == ".csv") {
-      return path.string();
+      return (path.parent_path() / std::format("{}_{}_{}.csv", path.stem().string(), session_id, unix_ms)).string();
     }
     return (path / std::format("abr_{}_{}.csv", session_id, unix_ms)).string();
+  }
+
+  metrics_writer_t::metrics_writer_t(std::string path, std::size_t queue_rows, std::uint64_t max_bytes):
+      path_ {std::move(path)},
+      queue_rows_ {std::max<std::size_t>(queue_rows, 1)},
+      max_bytes_ {max_bytes},
+      thread_ {&metrics_writer_t::run, this} {
+  }
+
+  metrics_writer_t::~metrics_writer_t() {
+    {
+      std::lock_guard lock {mutex_};
+      stop_ = true;
+    }
+    cv_.notify_one();
+    thread_.join();
+    if (const auto n = dropped(); n > 0) {
+      BOOST_LOG(warning) << "ABR: dropped " << n << " metrics rows for " << path_;
+    }
+  }
+
+  bool metrics_writer_t::push(std::string row) {
+    {
+      std::lock_guard lock {mutex_};
+      if (failed_ || queue_.size() >= queue_rows_) {
+        dropped_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+      }
+      queue_.push_back(std::move(row));
+    }
+    cv_.notify_one();
+    return true;
+  }
+
+  void metrics_writer_t::run() {
+    std::ofstream file;
+    std::uint64_t size = 0;
+    {
+      std::error_code ec;
+      const std::filesystem::path path {path_};
+      if (path.has_parent_path()) {
+        std::filesystem::create_directories(path.parent_path(), ec);
+      }
+      const auto status = std::filesystem::status(path, ec);
+      if (std::filesystem::exists(status) && !std::filesystem::is_regular_file(status)) {
+        BOOST_LOG(warning) << "ABR: metrics path " << path_ << " exists and is not a regular file; metrics disabled";
+      } else {
+        size = std::filesystem::exists(status) ? std::filesystem::file_size(path, ec) : 0;
+        file.open(path, std::ios::out | std::ios::app | std::ios::binary);
+        if (!file.is_open()) {
+          BOOST_LOG(warning) << "ABR: could not open metrics file " << path_;
+        } else {
+          if (size == 0) {
+            const auto header = metrics_csv_header() + '\n';
+            file << header;
+            size += header.size();
+          }
+          file.flush();
+          BOOST_LOG(info) << "ABR: writing per-tick metrics to " << path_;
+        }
+      }
+    }
+
+    std::unique_lock lock {mutex_};
+    if (!file.is_open()) {
+      failed_ = true;
+      dropped_.fetch_add(queue_.size(), std::memory_order_relaxed);
+      queue_.clear();
+      return;
+    }
+
+    bool capped = false;
+    while (true) {
+      cv_.wait(lock, [this] {
+        return stop_ || !queue_.empty();
+      });
+      std::deque<std::string> batch;
+      batch.swap(queue_);
+      const bool stopping = stop_;
+      lock.unlock();
+
+      for (auto &row : batch) {
+        if (capped || size + row.size() + 1 > max_bytes_) {
+          if (!capped) {
+            capped = true;
+            BOOST_LOG(warning) << "ABR: metrics file " << path_ << " reached " << max_bytes_ << " bytes; further rows are dropped";
+          }
+          dropped_.fetch_add(1, std::memory_order_relaxed);
+          continue;
+        }
+        row += '\n';
+        file << row;
+        size += row.size();
+      }
+      file.flush();
+
+      lock.lock();
+      if (stopping && queue_.empty()) {
+        return;
+      }
+    }
   }
 
   stream_state_t::stream_state_t(const params_t &params, std::string metrics_path, std::uint32_t session_id):
@@ -52,6 +154,11 @@ namespace abr {
     logged_bitrate_ = min_bitrate_seen_ = probe.bitrate_kbps();
     logged_fec_ = max_fec_seen_ = probe.fec_percentage();
 
+    if (!metrics_path_.empty()) {
+      const auto unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+      metrics_ = std::make_unique<metrics_writer_t>(metrics_file_path(metrics_path_, session_id_, unix_ms));
+    }
+
     BOOST_LOG(info) << "ABR: enabled for session " << session_id_ << ": bitrate " << probe.params().min_bitrate_kbps << '-'
                     << probe.params().max_bitrate_kbps << " kbps, FEC " << probe.params().fec_min << '-' << probe.params().fec_max
                     << "% (configured " << probe.params().fec_configured << "%)";
@@ -61,9 +168,6 @@ namespace abr {
     if (controller_) {
       BOOST_LOG(info) << "ABR: session " << session_id_ << " ended: " << bitrate_changes_ << " bitrate changes (lowest "
                       << min_bitrate_seen_ << " kbps), " << fec_changes_ << " FEC changes (highest " << max_fec_seen_ << "%)";
-    }
-    if (metrics_.is_open()) {
-      metrics_.flush();
     }
   }
 
@@ -95,33 +199,6 @@ namespace abr {
     return !controller_ || now_ms >= next_tick_ms_;
   }
 
-  void stream_state_t::open_metrics() {
-    metrics_opened_ = true;
-
-    const auto unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-    const auto file = metrics_file_path(metrics_path_, session_id_, unix_ms);
-    if (file.empty()) {
-      return;
-    }
-
-    std::error_code ec;
-    const std::filesystem::path path {file};
-    if (path.has_parent_path()) {
-      std::filesystem::create_directories(path.parent_path(), ec);
-    }
-    const bool write_header = !std::filesystem::exists(path, ec) || std::filesystem::file_size(path, ec) == 0;
-
-    metrics_.open(path, std::ios::out | std::ios::app);
-    if (!metrics_.is_open()) {
-      BOOST_LOG(warning) << "ABR: could not open metrics file " << file;
-      return;
-    }
-    if (write_header) {
-      metrics_ << metrics_csv_header() << '\n';
-    }
-    BOOST_LOG(info) << "ABR: writing per-tick metrics to " << file;
-  }
-
   void stream_state_t::log_change(std::int64_t now_ms, const decision_t &decision) {
     if (decision.bitrate_changed || decision.fec_changed) {
       ++unlogged_changes_;
@@ -151,11 +228,12 @@ namespace abr {
     }
     next_tick_ms_ = std::max(next_tick_ms_ + tick_interval_ms, now_ms + tick_interval_ms / 2);
 
-    if (link_->unsupported.load(std::memory_order_relaxed) && controller_->params().adapt_bitrate) {
-      controller_->set_adapt_bitrate(false);
+    if (link_->unsupported.load(std::memory_order_acquire) && controller_->params().adapt_bitrate) {
+      // The encoder stays where it last applied a change (0: its initial bitrate, the ceiling)
+      controller_->set_adapt_bitrate(false, link_->applied_kbps.load(std::memory_order_relaxed));
       if (!unsupported_logged_) {
         unsupported_logged_ = true;
-        BOOST_LOG(info) << "ABR: encoder cannot change bitrate live; bitrate stays at " << controller_->bitrate_kbps()
+        BOOST_LOG(info) << "ABR: encoder bitrate is fixed at " << controller_->bitrate_kbps()
                         << " kbps, adaptive FEC remains active (up to " << controller_->fec_percentage() << "% or the wire ceiling)";
       }
     }
@@ -185,15 +263,9 @@ namespace abr {
 
     log_change(now_ms, decision);
 
-    if (!metrics_opened_) {
-      open_metrics();
-    }
-    if (metrics_.is_open()) {
-      metrics_ << metrics_csv_row(now_ms - start_ms_, input, decision, controller_->params().adapt_bitrate) << '\n';
-      if (now_ms - last_flush_ms_ >= 1000) {
-        metrics_.flush();
-        last_flush_ms_ = now_ms;
-      }
+    // The writer thread does the file I/O; this only formats and queues the row
+    if (metrics_) {
+      metrics_->push(metrics_csv_row(now_ms - start_ms_, input, decision, controller_->params().adapt_bitrate));
     }
 
     return decision;

@@ -680,6 +680,7 @@ namespace NVENC_NAMESPACE {
       enc_config.rcParams.averageBitRate,
       enc_config.rcParams.vbvBufferSize,
       enc_config.rcParams.vbvInitialDelay,
+      get_encoder_cap(init_params.encodeGUID, NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE) != 0,
     });
     reconfigure_state->init_params.encodeConfig = &reconfigure_state->enc_config;
 
@@ -841,8 +842,12 @@ namespace NVENC_NAMESPACE {
     return true;
   }
 
+  bool nvenc_base::supports_bitrate_change() const {
+    return encoder && reconfigure_state && reconfigure_state->dynamic_bitrate && nvenc && nvenc->nvEncReconfigureEncoder;
+  }
+
   bool nvenc_base::set_bitrate(uint32_t bitrate_kbps) {
-    if (!encoder || !reconfigure_state || bitrate_kbps == 0 || !nvenc->nvEncReconfigureEncoder) {
+    if (!supports_bitrate_change() || bitrate_kbps == 0) {
       return false;
     }
 

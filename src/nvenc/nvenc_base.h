@@ -90,7 +90,28 @@ namespace NVENC_NAMESPACE {
      */
     bool set_bitrate(uint32_t bitrate_kbps) override;
 
+    /**
+     * @brief Whether the current encoder reported `NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE`.
+     *
+     * @return `true` if `set_bitrate()` may succeed.
+     */
+    bool supports_bitrate_change() const override;
+
   protected:
+    /**
+     * @brief Encoder settings kept for `nvEncReconfigureEncoder()`.
+     */
+    struct reconfigure_state_t {
+      NV_ENC_INITIALIZE_PARAMS init_params;  ///< Initialization parameters used to create the encoder.
+      NV_ENC_CONFIG enc_config;  ///< Current encoder configuration.
+      uint32_t base_bitrate;  ///< Average bitrate at creation, in bits per second.
+      uint32_t base_vbv_buffer_size;  ///< VBV buffer size at creation, in bits (0 = driver default).
+      uint32_t base_vbv_initial_delay;  ///< VBV initial delay at creation, in bits (0 = driver default).
+      bool dynamic_bitrate = false;  ///< Whether the encoder reported `NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE`.
+    };
+
+    std::unique_ptr<reconfigure_state_t> reconfigure_state;  ///< Saved settings, or null when no encoder exists.
+
     /**
      * @brief Required. Used for loading NvEnc library and setting `nvenc` variable with `NvEncodeAPICreateInstance()`.
      *        Called during `create_encoder()` if `nvenc` variable is not initialized.
@@ -344,19 +365,6 @@ namespace NVENC_NAMESPACE {
     ) const;
 
     NV_ENC_OUTPUT_PTR output_bitstream = nullptr;
-
-    /**
-     * @brief Encoder settings kept for `nvEncReconfigureEncoder()`.
-     */
-    struct reconfigure_state_t {
-      NV_ENC_INITIALIZE_PARAMS init_params;  ///< Initialization parameters used to create the encoder.
-      NV_ENC_CONFIG enc_config;  ///< Current encoder configuration.
-      uint32_t base_bitrate;  ///< Average bitrate at creation, in bits per second.
-      uint32_t base_vbv_buffer_size;  ///< VBV buffer size at creation, in bits (0 = driver default).
-      uint32_t base_vbv_initial_delay;  ///< VBV initial delay at creation, in bits (0 = driver default).
-    };
-
-    std::unique_ptr<reconfigure_state_t> reconfigure_state;  ///< Saved settings, or null when no encoder exists.
 
     struct {
       uint64_t last_encoded_frame_index = 0;

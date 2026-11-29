@@ -206,13 +206,15 @@ namespace abr {
     /**
      * @brief Enable or disable encoder bitrate adaptation.
      *
-     * Called when the encoder reports that live reconfiguration is unsupported. The
-     * encoder bitrate then stays at the ceiling, and FEC is limited so that the wire
-     * rate stays within the ceiling.
+     * Called when the encoder's bitrate becomes fixed: it never supported live
+     * reconfiguration, or a change kept failing. The controller then reports the bitrate
+     * the encoder really runs at, and limits FEC so that video plus FEC stays within the
+     * wire ceiling at that bitrate.
      *
      * @param enabled Whether the encoder bitrate may change.
+     * @param fixed_kbps Bitrate the encoder is fixed at, or 0 for the ceiling (the initial bitrate).
      */
-    void set_adapt_bitrate(bool enabled);
+    void set_adapt_bitrate(bool enabled, int fixed_kbps = 0);
 
     /**
      * @brief Current encoder bitrate target.
@@ -310,15 +312,33 @@ namespace abr {
     action_e update_wire(const tick_input_t &input, signals_t &signals);
 
     /**
+     * @brief Attribute this tick's reported loss to congestion or to random loss.
+     *
+     * Loss is congestion loss while the filtered or the raw queueing delay is at the queueing
+     * level, and for a hangover of `srtt + fec_report_interval_ms + tick` after the filtered
+     * queue falls, because loss reports lag the queue signal by up to that much. Fills in the
+     * random loss ratio and lossy ticks of the loss window, which FEC sizing uses always and
+     * the bitrate controller uses while no queue is visible.
+     *
+     * @param input Tick input.
+     * @param signals Signals for this tick (queueing delay already computed).
+     */
+    void attribute_loss(const tick_input_t &input, const signals_t &signals);
+
+    /**
+     * @brief Largest FEC percentage at which the wire budget still covers the bitrate floor.
+     *
+     * @return FEC cap, at least `fec_min` (255 when the bitrate is fixed).
+     */
+    int floor_fec_cap() const;
+
+    /**
      * @brief Run the adaptive FEC step.
      *
-     * First attributes this tick's reported loss: it is congestion loss, which FEC must not
-     * size for, while the queue is up (filtered or in the raw RTT sample), and for a hangover
-     * of `srtt + fec_report_interval_ms + tick` after the filtered queue falls below the
-     * queueing level, because loss reports lag the queue signal by up to that much. Only the
-     * remaining (random) loss feeds the loss envelope.
+     * Only random loss (see `attribute_loss()`) feeds the loss envelope. FEC is capped at
+     * `fec_cap()` and at `floor_fec_cap()`.
      *
-     * Then raises FEC to the envelope's target at once, and releases it in one of two ways:
+     * Raises FEC to the envelope's target at once, and releases it in one of two ways:
      * - after a loss episode, once the random loss has needed no more than `fec_min` for
      *   `max(fec_release_clean_ms, fec_release_gap_factor * longest clean gap in the episode)`,
      *   one quantum per loss window plus hangover;
@@ -363,6 +383,7 @@ namespace abr {
     double wire_;  ///< Current wire budget.
     int fec_;  ///< Current FEC percentage.
     int bitrate_kbps_;  ///< Current encoder bitrate.
+    int fixed_bitrate_kbps_ = 0;  ///< Bitrate the encoder is fixed at while `adapt_bitrate` is off.
 
     std::deque<sample_t> samples_;  ///< Loss window samples.
     std::deque<rtt_point_t> rtt_short_;  ///< RTT samples in the short window.
@@ -387,6 +408,10 @@ namespace abr {
     std::int64_t last_fec_change_ = -1;  ///< Last FEC change, or -1.
     std::int64_t last_fec_up_ = -1;  ///< Last FEC increase, or -1.
     double raw_queue_ms_ = 0.0;  ///< Queueing delay in this tick's raw RTT sample (no short-window filter).
+    bool queue_up_ = false;  ///< Whether this tick's filtered or raw queueing delay is at the queueing level.
+    std::int64_t hangover_ms_ = 0;  ///< This tick's loss-report hangover.
+    double random_loss_ = 0.0;  ///< Random (non-congestion) loss ratio over the loss window.
+    int random_lossy_ticks_ = 0;  ///< Lossy ticks in the loss window whose loss is random.
     std::int64_t last_queueing_ = -1;  ///< Last tick whose filtered queueing delay reached the queueing level, or -1.
     bool fec_episode_ = false;  ///< Whether FEC is raised because of loss (not the session's starting FEC).
     std::int64_t last_fec_dirty_ = -1;  ///< Last tick whose random loss needed more than `fec_min`, or -1.

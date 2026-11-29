@@ -44,8 +44,9 @@ namespace {
       if (d.fec_percentage < params.fec_min || d.fec_percentage > params.fec_max) {
         return testing::AssertionFailure() << "fec " << d.fec_percentage << " out of bounds at t=" << step.t;
       }
+      // Also at the bitrate floor: there FEC must shrink to fit, not overshoot the budget
       const double wire = d.bitrate_kbps * (100.0 + d.fec_percentage) / 100.0;
-      if (d.bitrate_kbps > params.min_bitrate_kbps && wire > d.wire_budget_kbps + 1.0) {
+      if (wire > d.wire_budget_kbps + 1.0) {
         return testing::AssertionFailure() << "video plus FEC " << wire << " exceeds budget " << d.wire_budget_kbps << " at t=" << step.t;
       }
       if (wire > sim.controller.wire_max_kbps() + 1.0) {
@@ -153,8 +154,9 @@ TEST(AbrControllerTests, LossReportedAfterTheQueueDrainsIsCongestionLoss) {
   // The starting FEC (20%) settles at the minimum on a clean link
   ASSERT_EQ(f.clean_until(12'000).fec_percentage, 10);
 
-  // 3 s of congestion: 150 ms of queue, a third of the packets lost
-  for (int i = 0; i < 30; ++i) {
+  // 0.5 s of congestion: 150 ms of queue, a third of the packets lost (short enough that the
+  // budget stays above the floor, where FEC could not rise at all)
+  for (int i = 0; i < 5; ++i) {
     f.tick(180, 50);
   }
   // The queue drains in one tick, but loss reports keep arriving: one report batch plus one
@@ -172,6 +174,7 @@ TEST(AbrControllerTests, LossReportedAfterTheQueueDrainsIsCongestionLoss) {
   // Loss well after the hangover is random loss again: FEC reacts within one tick
   // (40 of the window's 800 packets)
   const auto d = f.tick(30, 40, 30);
+  ASSERT_GT(d.bitrate_kbps, 2'000);
   EXPECT_GT(d.fec_percentage, 10);
   EXPECT_NEAR(d.signals.loss_envelope, 0.05, 0.001);
 }
@@ -279,6 +282,91 @@ TEST(AbrControllerTests, FecHoldLengthensAfterAGapLongerThanTheMinimum) {
   }
   EXPECT_LE(in_long_gap, 2);
   EXPECT_GT(sim.history.back().decision.fec_percentage, 10);
+}
+
+TEST(AbrControllerTests, FecFitsTheBudgetAtTheBitrateFloor) {
+  // Heavy random loss raises FEC to 40%, then a deep capacity drop takes the wire budget to
+  // the floor: video cannot go below 2 000 kbps, so FEC has to shrink to fit the budget
+  link_t link;
+  link.capacity_kbps = [](std::int64_t t) {
+    return t >= 15'000 ? 1'000.0 : 60'000.0;
+  };
+  link.random_loss = [](std::int64_t t, std::mt19937 &) {
+    return t >= 10'000 ? 0.12 : 0.0;
+  };
+  simulator_t sim {owner_params(), link, 5};
+  sim.run(30'000);
+
+  bool at_floor = false;
+  bool raised = false;
+  for (const auto &step : sim.history) {
+    const auto &d = step.decision;
+    raised = raised || d.fec_percentage == 40;
+    if (d.bitrate_kbps == 2'000) {
+      at_floor = true;
+      ASSERT_LE(2'000 * (100 + d.fec_percentage), d.wire_budget_kbps * 100 + 100) << "t=" << step.t;
+    }
+  }
+  EXPECT_TRUE(raised);
+  EXPECT_TRUE(at_floor);
+  EXPECT_TRUE(budget_and_bounds_held(sim));
+}
+
+TEST(AbrControllerTests, FixedEncoderReportsTheBitrateItIsFixedAt) {
+  abr::controller_t controller {owner_params(), 0};
+  controller.set_adapt_bitrate(false, 8'000);
+  EXPECT_EQ(controller.bitrate_kbps(), 8'000);
+  // FEC may use what the wire ceiling leaves over at 8 Mbps, within abr_fec_max
+  abr::tick_input_t input;
+  abr::decision_t d;
+  for (int i = 1; i <= 100; ++i) {
+    input.now_ms = i * 100;
+    input.packets_sent = 100;
+    input.packets_lost = i > 30 ? 30 : 0;
+    input.blocks_reported = input.packets_lost ? 1 : 0;
+    input.rtt_valid = true;
+    input.rtt_sample_ms = 30;
+    input.srtt_ms = 30;
+    d = controller.update(input);
+    ASSERT_EQ(d.bitrate_kbps, 8'000);
+    ASSERT_LE(8'000 * (100 + d.fec_percentage), ceiling_kbps * 120);
+  }
+  EXPECT_EQ(d.fec_percentage, 40);
+
+  // Fixed at 0 (never applied a change) means the initial bitrate, the ceiling
+  abr::controller_t ceiling {owner_params(), 0};
+  ceiling.set_adapt_bitrate(false);
+  EXPECT_EQ(ceiling.bitrate_kbps(), ceiling_kbps);
+}
+
+TEST(AbrControllerTests, LossReportedAfterTheQueueDrainsDoesNotCutTheBitrate) {
+  feeder_t f;
+  ASSERT_EQ(f.clean_until(12'000).bitrate_kbps, ceiling_kbps);
+
+  // 1.5 s of heavy congestion: the controller cuts
+  int cuts = 0;
+  for (int i = 0; i < 15; ++i) {
+    cuts += f.tick(180, 80).action == abr::action_e::decrease ? 1 : 0;
+  }
+  ASSERT_GE(cuts, 1);
+  // Let the decrease hold and drain window expire with the queue still up but no new loss
+  for (int i = 0; i < 25; ++i) {
+    f.tick(180, 0);
+  }
+  // Last congestion burst, then the queue empties while its loss is still being reported
+  for (int i = 0; i < 3; ++i) {
+    f.tick(180, 90);
+  }
+  for (int i = 0; i < 3; ++i) {
+    const auto d = f.tick(30, 90, 120);
+    EXPECT_NE(d.action, abr::action_e::decrease) << "t=" << f.now;
+    EXPECT_EQ(d.signals.reasons & (abr::reason_loss_severe | abr::reason_loss_only), 0u) << "t=" << f.now;
+  }
+  // The windowed loss is still severe while those reports age out: no cut either
+  for (int i = 0; i < 5; ++i) {
+    const auto d = f.tick(30, 0, 120);
+    EXPECT_NE(d.action, abr::action_e::decrease) << "t=" << f.now;
+  }
 }
 
 TEST(AbrControllerTests, StartsAtCeilingWithConfiguredFec) {

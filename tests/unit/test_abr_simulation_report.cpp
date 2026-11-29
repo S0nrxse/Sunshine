@@ -168,6 +168,49 @@ TEST(DISABLED_AbrSimulationReport, SteadyProfiles) {
   }
 }
 
+TEST(DISABLED_AbrSimulationReport, SteadyProfilesOverSeeds) {
+  // The single-seed rows above swing with one chance event (two delay spikes in a row);
+  // the distribution over seeds is what a change must not worsen
+  for (const bool p3 : {false, true}) {
+    std::vector<double> mins;
+    std::vector<double> means;
+    std::vector<double> rates;
+    std::vector<double> fecs;
+    for (unsigned seed = 1; seed <= 20; ++seed) {
+      link_t link;
+      link.capacity_kbps = [p3](std::int64_t) {
+        return p3 ? 30'000.0 : 40'000.0;
+      };
+      link.queue_ms = 100.0;
+      auto ge = std::make_shared<gilbert_elliott_t>(p3 ? gilbert_elliott_t {0.03, 0.3, 0.35} : gilbert_elliott_t {0.02, 0.4, 0.2});
+      link.random_loss = [ge](std::int64_t, std::mt19937 &rng) {
+        return ge->next(rng);
+      };
+      if (p3) {
+        link.extra_delay_ms = [](std::int64_t, std::mt19937 &rng) {
+          std::uniform_real_distribution<double> u {0.0, 1.0};
+          return u(rng) < 0.2 ? 50.0 + 60.0 * u(rng) : std::abs(std::normal_distribution<double> {0.0, 3.0}(rng));
+        };
+      } else {
+        link.extra_delay_ms = [](std::int64_t, std::mt19937 &rng) {
+          std::uniform_real_distribution<double> u {0.0, 1.0};
+          return std::abs(std::normal_distribution<double> {0.0, 3.0}(rng)) + (u(rng) < 0.02 ? 12.0 : 0.0);
+        };
+      }
+      simulator_t sim {owner_params(), link, seed};
+      sim.run(90'000);
+      const auto s = summarize(sim, 10'000, 90'000);
+      mins.push_back(s.min_bitrate);
+      means.push_back(s.mean_bitrate);
+      rates.push_back(s.changes_per_s);
+      fecs.push_back(s.mean_fec);
+    }
+    say("%s x20 seeds: changes/s median %.2f max %.2f; min bitrate median %.0f worst %.0f kbps; mean bitrate median %.0f kbps; FEC mean median %.1f%%\n",
+        p3 ? "P3-like" : "P2-like", percentile(rates, 0.5), percentile(rates, 1.0), percentile(mins, 0.5), percentile(mins, 0.0),
+        percentile(means, 0.5), percentile(fecs, 0.5));
+  }
+}
+
 TEST(DISABLED_AbrSimulationReport, FecReaction) {
   for (const double loss : {0.03, 0.12}) {
     link_t link;
