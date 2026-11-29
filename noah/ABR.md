@@ -226,6 +226,9 @@ The result is never below `W × 0.5` or the floor.
     window of reports before the next, so returning loss stops the release where it is needed instead of
     overshooting and re-raising. The envelope is capped at what the new level covers.
   - A single burst: FEC back at the minimum 5.1 s after it (before: 10.1 s).
+- On the PC (S4 smoke, `noah/bench/results/fectune-20261129.md`): FEC stays at 10% through the drop and drain. Loss
+  reported 100 ms after the queue fell was attributed to congestion. Video was back at ≥ 90% of `B_max` 4.41 s after
+  capacity returned, against 22.35 s before.
 - **Slow release otherwise** (starting FEC, or loss that continues at a lower level): no decrease for 10 s after
   an increase, then at most every 5 s, to the target. During a loss episode never below what the peak random loss
   of the last 10 s needs, so FEC does not dip between the bursts of sustained loss and re-raise.
