@@ -449,6 +449,25 @@ namespace video {
      * @param last_frame Last frame.
      */
     virtual void invalidate_ref_frames(int64_t first_frame, int64_t last_frame) = 0;
+
+    /**
+     * @brief Whether this encoder can change its bitrate without being recreated.
+     *
+     * @return `true` if `set_bitrate()` may succeed.
+     */
+    virtual bool supports_live_bitrate() const {
+      return false;
+    }
+
+    /**
+     * @brief Change the target bitrate between frames, without forcing an IDR frame.
+     *
+     * @param bitrate_kbps New target bitrate in kbps.
+     * @return `true` if the encoder applied the new bitrate.
+     */
+    virtual bool set_bitrate(int bitrate_kbps) {
+      return false;
+    }
   };
 
   // encoders

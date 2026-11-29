@@ -1,0 +1,489 @@
+/**
+ * @file src/abr/abr_controller.cpp
+ * @brief Definitions for the Sunshine-NOAH adaptive bitrate and FEC controller.
+ */
+// standard includes
+#include <algorithm>
+#include <cmath>
+#include <format>
+
+// local includes
+#include "abr_controller.h"
+
+namespace abr {
+
+  const char *action_name(action_e action) {
+    switch (action) {
+      case action_e::warmup:
+        return "warmup";
+      case action_e::hold:
+        return "hold";
+      case action_e::decrease:
+        return "decrease";
+      case action_e::increase:
+        return "increase";
+      case action_e::probe:
+        return "probe";
+    }
+    return "unknown";
+  }
+
+  std::string reasons_string(unsigned reasons) {
+    static constexpr struct {
+      unsigned flag;
+      const char *name;
+    } names[] = {
+      {reason_delay, "delay"},
+      {reason_delay_heavy, "delay_heavy"},
+      {reason_loss_heavy, "loss_heavy"},
+      {reason_loss_with_delay, "loss_with_delay"},
+      {reason_loss_severe, "loss_severe"},
+      {reason_loss_only, "loss_only"},
+    };
+
+    std::string out;
+    for (const auto &entry : names) {
+      if (reasons & entry.flag) {
+        if (!out.empty()) {
+          out += '+';
+        }
+        out += entry.name;
+      }
+    }
+    return out.empty() ? "none" : out;
+  }
+
+  controller_t::controller_t(const params_t &params, std::int64_t start_ms):
+      params_ {params},
+      start_ms_ {start_ms},
+      last_ms_ {start_ms} {
+    params_.max_bitrate_kbps = std::max(params_.max_bitrate_kbps, 1);
+    params_.min_bitrate_kbps = std::clamp(params_.min_bitrate_kbps, 1, params_.max_bitrate_kbps);
+    params_.fec_configured = std::clamp(params_.fec_configured, 0, 255);
+    params_.fec_min = std::clamp(params_.fec_min, 0, 255);
+    params_.fec_max = std::clamp(params_.fec_max, params_.fec_min, 255);
+
+    wire_max_ = params_.max_bitrate_kbps * (100.0 + params_.fec_configured) / 100.0;
+    wire_min_ = std::min(wire_max_, params_.min_bitrate_kbps * (100.0 + params_.fec_min) / 100.0);
+    wire_ = wire_max_;
+    fec_ = std::clamp(params_.fec_configured, params_.fec_min, fec_cap());
+    bitrate_kbps_ = compute_bitrate();
+
+    // Start at the configured FEC and keep it until the link has been clean for a while
+    last_fec_up_ = start_ms;
+    last_fec_change_ = start_ms;
+  }
+
+  void controller_t::set_adapt_bitrate(bool enabled) {
+    params_.adapt_bitrate = enabled;
+    if (!enabled) {
+      wire_ = wire_max_;
+      congestion_rate_ = 0.0;
+      fec_ = std::min(fec_, fec_cap());
+    }
+    bitrate_kbps_ = compute_bitrate();
+  }
+
+  int controller_t::fec_cap() const {
+    if (params_.adapt_bitrate) {
+      return params_.fec_max;
+    }
+
+    // With a fixed encoder bitrate, FEC may only use what the wire ceiling leaves over.
+    const auto spare = static_cast<int>(std::floor(100.0 * wire_max_ / params_.max_bitrate_kbps - 100.0 + 1e-9));
+    return std::clamp(spare, params_.fec_min, params_.fec_max);
+  }
+
+  int controller_t::compute_bitrate() const {
+    if (!params_.adapt_bitrate) {
+      return params_.max_bitrate_kbps;
+    }
+
+    const auto raw = static_cast<int>(std::floor(wire_ * 100.0 / (100.0 + fec_) + 1e-9));
+    return std::clamp(raw, params_.min_bitrate_kbps, params_.max_bitrate_kbps);
+  }
+
+  void controller_t::update_loss(const tick_input_t &input, signals_t &signals) {
+    const auto &tuning = params_.tuning;
+    const auto now = input.now_ms;
+
+    const auto tick_denominator = std::max(input.packets_sent, input.packets_lost);
+    const double tick_loss = tick_denominator ? static_cast<double>(input.packets_lost) / tick_denominator : 0.0;
+
+    samples_.push_back(sample_t {
+      now,
+      input.packets_sent,
+      input.packets_lost,
+      input.blocks_unrecoverable + input.rfi_requests + input.idr_requests,
+      input.bytes_sent,
+      tick_loss >= tuning.loss_tick_threshold,
+    });
+    while (!samples_.empty() && samples_.front().t <= now - tuning.loss_window_ms) {
+      samples_.pop_front();
+    }
+
+    std::uint64_t sent = 0;
+    std::uint64_t lost = 0;
+    std::uint64_t bytes = 0;
+    for (const auto &sample : samples_) {
+      sent += sample.sent;
+      lost += sample.lost;
+      bytes += sample.bytes;
+      signals.events += sample.events;
+      signals.lossy_ticks += sample.lossy ? 1 : 0;
+    }
+
+    const auto denominator = std::max(sent, lost);
+    signals.loss_ratio = denominator ? static_cast<double>(lost) / static_cast<double>(denominator) : 0.0;
+    signals.sent_kbps = static_cast<double>(bytes) * 8.0 / static_cast<double>(tuning.loss_window_ms);
+  }
+
+  void controller_t::update_rtt(const tick_input_t &input, signals_t &signals) {
+    const auto &tuning = params_.tuning;
+    const auto now = input.now_ms;
+
+    if (input.rtt_valid) {
+      const auto sample = input.rtt_sample_ms ? input.rtt_sample_ms : input.srtt_ms;
+      rtt_short_.push_back(rtt_point_t {now, sample});
+
+      const auto bucket_start = now - (now % 1000);
+      if (rtt_buckets_.empty() || rtt_buckets_.back().t != bucket_start) {
+        rtt_buckets_.push_back(rtt_point_t {bucket_start, sample});
+      } else {
+        rtt_buckets_.back().rtt = std::min(rtt_buckets_.back().rtt, sample);
+      }
+    }
+
+    while (!rtt_short_.empty() && rtt_short_.front().t <= now - tuning.rtt_short_window_ms) {
+      rtt_short_.pop_front();
+    }
+    while (!rtt_buckets_.empty() && rtt_buckets_.front().t + 1000 <= now - tuning.rtt_base_window_ms) {
+      rtt_buckets_.pop_front();
+    }
+
+    if (rtt_short_.empty() || rtt_buckets_.empty()) {
+      return;
+    }
+
+    auto short_min = rtt_short_.front().rtt;
+    for (const auto &point : rtt_short_) {
+      short_min = std::min(short_min, point.rtt);
+    }
+    auto base = rtt_buckets_.front().rtt;
+    for (const auto &bucket : rtt_buckets_) {
+      base = std::min(base, bucket.rtt);
+    }
+
+    signals.short_rtt_ms = short_min;
+    signals.base_rtt_ms = base;
+    signals.queue_delay_ms = short_min > base ? static_cast<double>(short_min - base) : 0.0;
+
+    // Delay gradient: how fast the queue grows. If the queue grows at g ms per ms while
+    // we send at rate S, the bottleneck drains at about S / (1 + g).
+    queue_history_.emplace_back(now, signals.queue_delay_ms);
+    while (queue_history_.size() > 1 && queue_history_.front().first < now - tuning.gradient_window_ms) {
+      queue_history_.pop_front();
+    }
+    const auto &[oldest_t, oldest_q] = queue_history_.front();
+    if (now > oldest_t) {
+      signals.delay_gradient = (signals.queue_delay_ms - oldest_q) / static_cast<double>(now - oldest_t);
+    }
+  }
+
+  action_e controller_t::update_wire(const tick_input_t &input, signals_t &signals) {
+    const auto &tuning = params_.tuning;
+    const auto now = input.now_ms;
+
+    if (now - start_ms_ < tuning.warmup_ms) {
+      signals.clean = true;
+      return action_e::warmup;
+    }
+
+    const auto loss = signals.loss_ratio;
+    const auto queue = signals.queue_delay_ms;
+    const bool queueing = queue >= tuning.delay_threshold_ms / 2.0;
+
+    unsigned reasons = reason_none;
+    if (queue >= tuning.delay_threshold_ms) {
+      reasons |= reason_delay;
+    }
+    if (queue >= tuning.delay_heavy_ms) {
+      reasons |= reason_delay_heavy;
+    }
+    if (signals.lossy_ticks >= tuning.loss_sustain_ticks && queueing) {
+      if (loss >= tuning.loss_with_delay) {
+        reasons |= reason_loss_with_delay;
+      }
+      if (loss >= tuning.loss_heavy) {
+        reasons |= reason_loss_heavy;
+      }
+    }
+    // Loss without queueing is handled by FEC first; it only counts once FEC is at its cap
+    if (signals.lossy_ticks >= tuning.loss_only_sustain_ticks && !queueing && loss >= tuning.loss_heavy && fec_ >= fec_cap()) {
+      reasons |= reason_loss_only;
+    }
+    if (signals.lossy_ticks >= tuning.loss_sustain_ticks && loss >= tuning.loss_severe) {
+      reasons |= reason_loss_severe;
+    }
+    signals.reasons = reasons;
+    signals.congested = reasons != reason_none;
+
+    const bool immediate = (reasons & (reason_delay_heavy | reason_loss_severe)) != 0;
+    if (!signals.congested) {
+      congested_since_ = -1;
+    } else if (congested_since_ < 0) {
+      congested_since_ = now;
+    }
+    // Loss conditions already require several lossy ticks; delay conditions must persist for `confirm_ms`
+    const bool loss_reason = (reasons & (reason_loss_heavy | reason_loss_with_delay | reason_loss_only | reason_loss_severe)) != 0;
+    const bool confirmed = signals.congested && (immediate || loss_reason || now - congested_since_ >= tuning.confirm_ms);
+
+    signals.clean = !signals.congested && loss < tuning.loss_clean && queue < tuning.delay_clean_ms;
+    if (!signals.clean) {
+      last_dirty_ = now;
+    } else if (now - last_dirty_ >= tuning.clean_hold_ms) {
+      loss_only_cuts_ = 0;
+    }
+
+    if (!params_.adapt_bitrate) {
+      return action_e::hold;
+    }
+
+    // Loss without queueing is most likely Wi-Fi loss rather than congestion. Cut gently,
+    // and stop cutting once cuts have not reduced it: FEC handles that loss instead.
+    const bool loss_only = reasons == reason_loss_only;
+    if (confirmed && !(loss_only && loss_only_cuts_ >= tuning.loss_only_cut_limit)) {
+      const auto hold = std::max<std::int64_t>(tuning.decrease_hold_ms, input.rtt_valid ? input.srtt_ms + 200 : 0);
+      if (last_decrease_ >= 0 && now - last_decrease_ < hold) {
+        return action_e::hold;
+      }
+
+      const bool draining = last_decrease_ >= 0 && now - last_decrease_ < tuning.drain_window_ms;
+      const bool queue_improving = queue <= queue_at_decrease_ * tuning.improving_ratio || queue < tuning.delay_threshold_ms;
+      const bool loss_improving = loss <= loss_at_decrease_ * tuning.improving_ratio || loss < tuning.loss_with_delay;
+      if (draining && queue_improving && loss_improving) {
+        return action_e::hold;
+      }
+
+      double target;
+      if (loss_only) {
+        target = wire_ * tuning.beta_loss_only;
+        if (last_decrease_ >= 0 && loss >= loss_at_decrease_ * tuning.loss_only_improvement) {
+          ++loss_only_cuts_;
+        } else {
+          loss_only_cuts_ = 1;
+        }
+      } else {
+        double factor = tuning.beta_max;
+        if (reasons & (reason_delay | reason_loss_with_delay)) {
+          factor = std::min(factor, tuning.beta_delay);
+        }
+        if (reasons & reason_delay_heavy) {
+          factor = std::min(factor, tuning.beta_delay_heavy);
+        }
+        if (reasons & (reason_loss_heavy | reason_loss_severe | reason_loss_with_delay)) {
+          factor = std::min(factor, std::clamp(1.0 - tuning.beta_loss_slope * loss, tuning.beta_min, tuning.beta_max));
+        }
+        target = wire_ * std::max(factor, tuning.beta_min);
+
+        // With loss and queueing, the path delivers about sent * (1 - loss): go below that so the queue drains
+        if ((reasons & (reason_loss_heavy | reason_loss_with_delay | reason_loss_severe)) && signals.sent_kbps > 0.0) {
+          target = std::min(target, tuning.delivered_margin * signals.sent_kbps * (1.0 - loss));
+        }
+        // A growing queue tells the bottleneck capacity; go below it so the queue drains
+        if (signals.delay_gradient >= tuning.gradient_min && signals.sent_kbps > 0.0) {
+          signals.capacity_kbps = signals.sent_kbps / (1.0 + signals.delay_gradient);
+          target = std::min(target, tuning.beta_drain * signals.capacity_kbps);
+        }
+        target = std::max(target, wire_ * tuning.beta_min);
+        loss_only_cuts_ = 0;
+      }
+
+      // Probe more slowly when congestion keeps recurring at the same rate (a stable bottleneck)
+      if (previous_congestion_rate_ > 0.0 && std::abs(wire_ - previous_congestion_rate_) <= tuning.same_rate_tolerance * previous_congestion_rate_) {
+        probe_interval_ = std::min(std::max(probe_interval_, tuning.probe_interval_ms) * 2, tuning.probe_interval_max_ms);
+      } else {
+        probe_interval_ = tuning.probe_interval_ms;
+      }
+      previous_congestion_rate_ = wire_;
+
+      congestion_rate_ = signals.capacity_kbps > 0.0 ? std::min(wire_, signals.capacity_kbps) : wire_;
+      congestion_time_ = now;
+      wire_ = std::max(wire_min_, std::min(target, wire_));
+      last_decrease_ = now;
+      last_dirty_ = now;
+      queue_at_decrease_ = queue;
+      loss_at_decrease_ = loss;
+      increase_streak_ = 0;
+      return action_e::decrease;
+    }
+
+    if (congestion_rate_ > 0.0 && now - congestion_time_ > tuning.congestion_memory_ms) {
+      congestion_rate_ = 0.0;
+    }
+
+    if (!signals.clean || wire_ >= wire_max_ || now - last_dirty_ < tuning.clean_hold_ms) {
+      return action_e::hold;
+    }
+    if (last_increase_ >= 0 && now - last_increase_ < tuning.increase_interval_ms) {
+      return action_e::hold;
+    }
+
+    const double step_fraction = std::min(tuning.increase_step * std::pow(tuning.increase_accel, increase_streak_), tuning.increase_step_max);
+    const double step = wire_max_ * step_fraction;
+
+    if (congestion_rate_ > 0.0) {
+      const double zone = std::min(wire_max_, tuning.probe_zone * congestion_rate_);
+      if (wire_ < zone) {
+        // Return to the probe zone in one step when it is within the largest step
+        wire_ = std::min(wire_ + std::max(step, std::min(zone - wire_, wire_max_ * tuning.increase_step_max)), zone);
+        ++increase_streak_;
+        last_increase_ = now;
+        return action_e::increase;
+      }
+
+      // Above the old congestion rate with no queue building: the path has more capacity now.
+      // A small overshoot builds the queue slowly, so require it to stay nearly empty.
+      const auto interval = std::max(probe_interval_, tuning.probe_interval_ms);
+      if (wire_ >= congestion_rate_) {
+        if (queue >= tuning.probe_clean_ms) {
+          probe_dirty_ = true;
+        }
+        if (!probe_dirty_ && now - last_increase_ >= tuning.probe_confirm_ms) {
+          congestion_rate_ = 0.0;
+          return action_e::hold;
+        }
+        if (now - last_increase_ < interval) {
+          return action_e::hold;
+        }
+        // Some queueing but no congestion: keep probing slowly from here
+        congestion_rate_ = wire_ + tuning.probe_step * wire_max_ * static_cast<double>(interval) / static_cast<double>(tuning.probe_interval_ms);
+      } else if (last_increase_ >= 0 && now - last_increase_ < interval) {
+        return action_e::hold;
+      }
+
+      // Probe at a constant average rate: a longer interval gets a larger step
+      const double probe = tuning.probe_step * wire_max_ * static_cast<double>(interval) / static_cast<double>(tuning.probe_interval_ms);
+      wire_ = std::min(wire_ + probe, wire_max_);
+      last_increase_ = now;
+      probe_dirty_ = false;
+      return action_e::probe;
+    }
+
+    wire_ = std::min(wire_ + step, wire_max_);
+    ++increase_streak_;
+    last_increase_ = now;
+    return action_e::increase;
+  }
+
+  bool controller_t::update_fec(std::int64_t now, signals_t &signals) {
+    const auto &tuning = params_.tuning;
+    const auto cap = fec_cap();
+    const auto previous = fec_;
+
+    // Loss envelope for FEC sizing. Loss that comes with queueing delay is congestion,
+    // which the bitrate controller handles; more FEC would only take bitrate from video.
+    const auto dt = std::max<std::int64_t>(0, now - last_ms_);
+    const double decay = std::pow(0.5, static_cast<double>(dt) / static_cast<double>(std::max<std::int64_t>(1, tuning.fec_loss_halflife_ms)));
+    loss_envelope_ *= decay;
+    if (signals.queue_delay_ms < tuning.delay_threshold_ms / 2.0) {
+      loss_envelope_ = std::max(loss_envelope_, signals.loss_ratio);
+    }
+    signals.loss_envelope = loss_envelope_;
+
+    if (fec_ > cap) {
+      fec_ = cap;
+    }
+
+    if (params_.fec_min < cap) {
+      const double scaled = std::min(tuning.fec_loss_margin * loss_envelope_, tuning.fec_loss_cap);
+      const double raw = 100.0 * scaled / (1.0 - scaled);
+      const int quantum = std::max(1, tuning.fec_quantum);
+      int target = static_cast<int>(std::ceil(raw / quantum - 1e-9)) * quantum;
+      target = std::clamp(target, params_.fec_min, cap);
+
+      if (target > fec_ && (last_fec_change_ < 0 || now - last_fec_change_ >= tuning.fec_up_interval_ms)) {
+        fec_ = target;
+        last_fec_up_ = now;
+        last_fec_change_ = now;
+      } else if (target < fec_ &&
+                 (last_fec_up_ < 0 || now - last_fec_up_ >= tuning.fec_down_hold_ms) &&
+                 (last_fec_change_ < 0 || now - last_fec_change_ >= tuning.fec_down_interval_ms)) {
+        fec_ = target;
+        last_fec_change_ = now;
+      }
+    }
+
+    return fec_ != previous;
+  }
+
+  decision_t controller_t::update(const tick_input_t &input) {
+    decision_t decision;
+    auto &signals = decision.signals;
+
+    update_loss(input, signals);
+    update_rtt(input, signals);
+    decision.action = update_wire(input, signals);
+    decision.fec_changed = update_fec(input.now_ms, signals);
+
+    const auto target = compute_bitrate();
+    const auto min_change = static_cast<int>(params_.tuning.min_bitrate_change * params_.max_bitrate_kbps);
+    if (target < bitrate_kbps_ ||
+        (target > bitrate_kbps_ && (target - bitrate_kbps_ >= min_change || target == params_.max_bitrate_kbps))) {
+      decision.bitrate_changed = true;
+      bitrate_kbps_ = target;
+    }
+
+    last_ms_ = input.now_ms;
+
+    decision.bitrate_kbps = bitrate_kbps_;
+    decision.fec_percentage = fec_;
+    decision.wire_budget_kbps = static_cast<int>(std::lround(wire_));
+    return decision;
+  }
+
+  std::string metrics_csv_header() {
+    return "t_ms,packets_sent,bytes_sent,packets_lost,blocks_reported,blocks_unrecoverable,rfi_requests,idr_requests,"
+           "rtt_sample_ms,srtt_ms,rttvar_ms,base_rtt_ms,short_rtt_ms,queue_delay_ms,delay_gradient,capacity_kbps,"
+           "loss_ratio,loss_envelope,lossy_ticks,events,sent_kbps,congested,reasons,action,wire_budget_kbps,bitrate_kbps,"
+           "fec_percentage,bitrate_changed,fec_changed,adapt_bitrate";
+  }
+
+  std::string metrics_csv_row(std::int64_t elapsed_ms, const tick_input_t &input, const decision_t &decision, bool adapt_bitrate) {
+    const auto &s = decision.signals;
+    return std::format(
+      "{},{},{},{},{},{},{},{},{},{},{},{:.0f},{:.0f},{:.0f},{:.3f},{:.0f},{:.4f},{:.4f},{},{},{:.0f},{},{},{},{},{},{},{},{},{}",
+      elapsed_ms,
+      input.packets_sent,
+      input.bytes_sent,
+      input.packets_lost,
+      input.blocks_reported,
+      input.blocks_unrecoverable,
+      input.rfi_requests,
+      input.idr_requests,
+      input.rtt_valid ? std::to_string(input.rtt_sample_ms) : std::string {},
+      input.rtt_valid ? std::to_string(input.srtt_ms) : std::string {},
+      input.rtt_valid ? std::to_string(input.rttvar_ms) : std::string {},
+      s.base_rtt_ms,
+      s.short_rtt_ms,
+      s.queue_delay_ms,
+      s.delay_gradient,
+      s.capacity_kbps,
+      s.loss_ratio,
+      s.loss_envelope,
+      s.lossy_ticks,
+      s.events,
+      s.sent_kbps,
+      s.congested ? 1 : 0,
+      reasons_string(s.reasons),
+      action_name(decision.action),
+      decision.wire_budget_kbps,
+      decision.bitrate_kbps,
+      decision.fec_percentage,
+      decision.bitrate_changed ? 1 : 0,
+      decision.fec_changed ? 1 : 0,
+      adapt_bitrate ? 1 : 0
+    );
+  }
+
+}  // namespace abr

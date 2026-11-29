@@ -260,6 +260,14 @@ namespace config {
 
     // Limit the packetsize to avoid fragmentation on a low MTU link
     int packetsize;  ///< Maximum payload size for network packets.
+
+    // Sunshine-NOAH adaptive bitrate and FEC (see noah/ABR.md). Defaults keep upstream behavior.
+    bool abr_enabled = false;  ///< Adapt the video bitrate and FEC to client feedback.
+    int abr_min_kbps = 2000;  ///< Lowest encoder bitrate the controller may choose.
+    int abr_fec_min = -1;  ///< Lowest adaptive FEC percentage, or -1 to use `fec_percentage`.
+    int abr_fec_max = -1;  ///< Highest adaptive FEC percentage, or -1 to use `fec_percentage`.
+    std::string abr_metrics_path;  ///< Optional per-tick controller CSV file or directory.
+    int noah_pacing_mbps = 0;  ///< Video send pacing rate in Mbps, or 0 for upstream pacing.
   };
 
   /**

@@ -11,6 +11,8 @@
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <limits>
+#include <memory>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -672,6 +674,15 @@ namespace NVENC_NAMESPACE {
                      << frame_size_format % (client_config.bitrate / 8. / client_config.framerate) << " kB";
     log_created_encoder(init_params, enc_config, config, client_config, buffer_format);
 
+    reconfigure_state = std::make_unique<reconfigure_state_t>(reconfigure_state_t {
+      init_params,
+      enc_config,
+      enc_config.rcParams.averageBitRate,
+      enc_config.rcParams.vbvBufferSize,
+      enc_config.rcParams.vbvInitialDelay,
+    });
+    reconfigure_state->init_params.encodeConfig = &reconfigure_state->enc_config;
+
     encoder_state = {};
     fail_guard.disable();
     return true;
@@ -706,6 +717,7 @@ namespace NVENC_NAMESPACE {
 
     encoder_state = {};
     encoder_params = {};
+    reconfigure_state.reset();
   }
 
   ::nvenc::nvenc_encoded_frame nvenc_base::encode_frame(uint64_t frame_index, bool force_idr) {
@@ -826,6 +838,50 @@ namespace NVENC_NAMESPACE {
       }
     }
 
+    return true;
+  }
+
+  bool nvenc_base::set_bitrate(uint32_t bitrate_kbps) {
+    if (!encoder || !reconfigure_state || bitrate_kbps == 0 || !nvenc->nvEncReconfigureEncoder) {
+      return false;
+    }
+
+    auto &state = *reconfigure_state;
+    const uint64_t new_bitrate = static_cast<uint64_t>(bitrate_kbps) * 1000;
+    if (new_bitrate > std::numeric_limits<uint32_t>::max() || state.base_bitrate == 0) {
+      return false;
+    }
+    if (state.enc_config.rcParams.averageBitRate == new_bitrate) {
+      return true;
+    }
+
+    // Scale the VBV with the bitrate so the buffer keeps holding the same number of frames
+    auto scale = [&](uint32_t base) {
+      return static_cast<uint32_t>(static_cast<uint64_t>(base) * new_bitrate / state.base_bitrate);
+    };
+
+    NV_ENC_CONFIG enc_config = state.enc_config;
+    enc_config.rcParams.averageBitRate = static_cast<uint32_t>(new_bitrate);
+    if (state.base_vbv_buffer_size) {
+      enc_config.rcParams.vbvBufferSize = std::max<uint32_t>(1, scale(state.base_vbv_buffer_size));
+    }
+    if (state.base_vbv_initial_delay) {
+      enc_config.rcParams.vbvInitialDelay = std::max<uint32_t>(1, scale(state.base_vbv_initial_delay));
+    }
+
+    NV_ENC_RECONFIGURE_PARAMS reconfigure_params = {.version = NV_ENC_RECONFIGURE_PARAMS_VER};
+    reconfigure_params.reInitEncodeParams = state.init_params;
+    reconfigure_params.reInitEncodeParams.encodeConfig = &enc_config;
+    reconfigure_params.resetEncoder = 0;
+    reconfigure_params.forceIDR = 0;
+
+    if (nvenc_failed(nvenc->nvEncReconfigureEncoder(encoder, &reconfigure_params))) {
+      BOOST_LOG(error) << "NvEnc: NvEncReconfigureEncoder() to " << bitrate_kbps << " kbps failed: " << last_nvenc_error_string;
+      return false;
+    }
+
+    state.enc_config = enc_config;
+    BOOST_LOG(debug) << "NvEnc: bitrate reconfigured to " << bitrate_kbps << " kbps, vbv " << enc_config.rcParams.vbvBufferSize << " bits";
     return true;
   }
 

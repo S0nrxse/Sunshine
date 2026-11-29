@@ -192,6 +192,13 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/round_robin.h"
         "${CMAKE_SOURCE_DIR}/src/stat_trackers.h"
         "${CMAKE_SOURCE_DIR}/src/stat_trackers.cpp"
+        "${CMAKE_SOURCE_DIR}/src/abr/abr_controller.cpp"
+        "${CMAKE_SOURCE_DIR}/src/abr/abr_controller.h"
+        "${CMAKE_SOURCE_DIR}/src/abr/abr_feedback.cpp"
+        "${CMAKE_SOURCE_DIR}/src/abr/abr_feedback.h"
+        "${CMAKE_SOURCE_DIR}/src/abr/abr_link.h"
+        "${CMAKE_SOURCE_DIR}/src/abr/abr_session.cpp"
+        "${CMAKE_SOURCE_DIR}/src/abr/abr_session.h"
         ${PLATFORM_TARGET_FILES})
 
 if(NOT SUNSHINE_ASSETS_DIR_DEF)
