@@ -6,11 +6,30 @@
 #include <algorithm>
 #include <cmath>
 #include <format>
+#include <limits>
 
 // local includes
 #include "abr_controller.h"
 
 namespace abr {
+
+  namespace {
+    /**
+     * @brief Convert to int, saturating at the int range (NaN gives 0).
+     *
+     * `std::lround()` returns `long`, which is 32-bit on Windows, and a double-to-int cast
+     * outside the range is undefined, so every conversion of a computed rate goes through this.
+     *
+     * @param value Value to convert (rounded toward zero).
+     * @return Saturated int.
+     */
+    int saturate_int(double value) {
+      if (std::isnan(value)) {
+        return 0;
+      }
+      return static_cast<int>(std::clamp(value, static_cast<double>(std::numeric_limits<int>::min()), static_cast<double>(std::numeric_limits<int>::max())));
+    }
+  }  // namespace
 
   const char *action_name(action_e action) {
     switch (action) {
@@ -74,12 +93,14 @@ namespace abr {
     last_fec_change_ = start_ms;
   }
 
-  void controller_t::set_adapt_bitrate(bool enabled) {
+  void controller_t::set_adapt_bitrate(bool enabled, int fixed_kbps) {
     params_.adapt_bitrate = enabled;
     if (!enabled) {
-      wire_ = wire_max_;
-      congestion_rate_ = 0.0;
+      fixed_bitrate_kbps_ = fixed_kbps > 0 ? std::clamp(fixed_kbps, 1, params_.max_bitrate_kbps) : params_.max_bitrate_kbps;
+      // No AIMD any more: the budget is what the fixed bitrate and the largest allowed FEC use
       fec_ = std::min(fec_, fec_cap());
+      wire_ = fixed_bitrate_kbps_ * (100.0 + fec_cap()) / 100.0;
+      congestion_rate_ = 0.0;
     }
     bitrate_kbps_ = compute_bitrate();
   }
@@ -90,16 +111,17 @@ namespace abr {
     }
 
     // With a fixed encoder bitrate, FEC may only use what the wire ceiling leaves over.
-    const auto spare = static_cast<int>(std::floor(100.0 * wire_max_ / params_.max_bitrate_kbps - 100.0 + 1e-9));
+    const auto fixed = fixed_bitrate_kbps_ > 0 ? fixed_bitrate_kbps_ : params_.max_bitrate_kbps;
+    const auto spare = std::clamp(saturate_int(std::floor(100.0 * wire_max_ / fixed - 100.0 + 1e-9)), 0, 255);
     return std::clamp(spare, params_.fec_min, params_.fec_max);
   }
 
   int controller_t::compute_bitrate() const {
     if (!params_.adapt_bitrate) {
-      return params_.max_bitrate_kbps;
+      return fixed_bitrate_kbps_ > 0 ? fixed_bitrate_kbps_ : params_.max_bitrate_kbps;
     }
 
-    const auto raw = static_cast<int>(std::floor(wire_ * 100.0 / (100.0 + fec_) + 1e-9));
+    const auto raw = saturate_int(std::floor(wire_ * 100.0 / (100.0 + fec_) + 1e-9));
     return std::clamp(raw, params_.min_bitrate_kbps, params_.max_bitrate_kbps);
   }
 
@@ -217,9 +239,12 @@ namespace abr {
       return action_e::warmup;
     }
 
-    const auto loss = signals.loss_ratio;
     const auto queue = signals.queue_delay_ms;
     const bool queueing = queue >= tuning.delay_threshold_ms / 2.0;
+    // While the queue is up, all loss is congestion signal. Once it is down, loss still
+    // reported from the queueing episode (the hangover) is old news and must not cut again.
+    const auto loss = queue_up_ ? signals.loss_ratio : random_loss_;
+    const auto lossy_ticks = queue_up_ ? signals.lossy_ticks : random_lossy_ticks_;
 
     unsigned reasons = reason_none;
     if (queue >= tuning.delay_threshold_ms) {
@@ -228,7 +253,7 @@ namespace abr {
     if (queue >= tuning.delay_heavy_ms) {
       reasons |= reason_delay_heavy;
     }
-    if (signals.lossy_ticks >= tuning.loss_sustain_ticks && queueing) {
+    if (lossy_ticks >= tuning.loss_sustain_ticks && queueing) {
       if (loss >= tuning.loss_with_delay) {
         reasons |= reason_loss_with_delay;
       }
@@ -237,10 +262,10 @@ namespace abr {
       }
     }
     // Loss without queueing is handled by FEC first; it only counts once FEC is at its cap
-    if (signals.lossy_ticks >= tuning.loss_only_sustain_ticks && !queueing && loss >= tuning.loss_heavy && fec_ >= fec_cap()) {
+    if (lossy_ticks >= tuning.loss_only_sustain_ticks && !queueing && loss >= tuning.loss_heavy && fec_ >= fec_cap()) {
       reasons |= reason_loss_only;
     }
-    if (signals.lossy_ticks >= tuning.loss_sustain_ticks && loss >= tuning.loss_severe) {
+    if (lossy_ticks >= tuning.loss_sustain_ticks && loss >= tuning.loss_severe) {
       reasons |= reason_loss_severe;
     }
     signals.reasons = reasons;
@@ -399,16 +424,13 @@ namespace abr {
     const double scaled = std::min(tuning.fec_loss_margin * loss, tuning.fec_loss_cap);
     const double raw = 100.0 * scaled / (1.0 - scaled);
     const int quantum = std::max(1, tuning.fec_quantum);
-    const int target = static_cast<int>(std::ceil(raw / quantum - 1e-9)) * quantum;
+    const int target = saturate_int(std::ceil(raw / quantum - 1e-9)) * quantum;
     return std::clamp(target, params_.fec_min, cap);
   }
 
-  bool controller_t::update_fec(const tick_input_t &input, signals_t &signals) {
+  void controller_t::attribute_loss(const tick_input_t &input, const signals_t &signals) {
     const auto &tuning = params_.tuning;
     const auto now = input.now_ms;
-    const auto cap = fec_cap();
-    const auto previous = fec_;
-    const int quantum = std::max(1, tuning.fec_quantum);
 
     // Attribute this tick's loss reports. A report arrives up to one report batch plus one
     // RTT after the loss, and is consumed on the next tick, so loss reported that long after
@@ -416,27 +438,52 @@ namespace abr {
     // RTT sample (short-window minimum), while the overflow loss is already being reported.
     const double queueing_level = tuning.delay_threshold_ms / 2.0;
     const auto tick = std::max<std::int64_t>(0, now - last_ms_);
-    const auto hangover = (input.rtt_valid ? static_cast<std::int64_t>(input.srtt_ms) : 0) + tuning.fec_report_interval_ms + tick;
+    hangover_ms_ = (input.rtt_valid ? static_cast<std::int64_t>(input.srtt_ms) : 0) + tuning.fec_report_interval_ms + tick;
     if (signals.queue_delay_ms >= queueing_level) {
       last_queueing_ = now;
     }
-    const bool congestion = signals.queue_delay_ms >= queueing_level || raw_queue_ms_ >= queueing_level ||
-                            (last_queueing_ >= 0 && now - last_queueing_ <= hangover);
+    queue_up_ = signals.queue_delay_ms >= queueing_level || raw_queue_ms_ >= queueing_level;
+    const bool congestion = queue_up_ || (last_queueing_ >= 0 && now - last_queueing_ <= hangover_ms_);
     if (!samples_.empty()) {
       samples_.back().congestion = congestion;
     }
 
-    // Random (non-congestion) loss ratio over the loss window
+    // Random (non-congestion) loss over the loss window
     std::uint64_t sent = 0;
     std::uint64_t lost = 0;
     std::uint64_t random_lost = 0;
+    random_lossy_ticks_ = 0;
     for (const auto &sample : samples_) {
       sent += sample.sent;
       lost += sample.lost;
-      random_lost += sample.congestion ? 0 : sample.lost;
+      if (!sample.congestion) {
+        random_lost += sample.lost;
+        random_lossy_ticks_ += sample.lossy ? 1 : 0;
+      }
     }
     const auto denominator = std::max(sent, lost);
-    const double random_loss = denominator ? static_cast<double>(random_lost) / static_cast<double>(denominator) : 0.0;
+    random_loss_ = denominator ? static_cast<double>(random_lost) / static_cast<double>(denominator) : 0.0;
+  }
+
+  int controller_t::floor_fec_cap() const {
+    if (!params_.adapt_bitrate) {
+      return 255;
+    }
+    // The largest FEC at which the budget still covers the video floor; above it the encoder
+    // would be clamped to the floor and video plus FEC would exceed the budget
+    const int quantum = std::max(1, params_.tuning.fec_quantum);
+    const double room = 100.0 * wire_ / params_.min_bitrate_kbps - 100.0;
+    return std::clamp(saturate_int(std::floor(room / quantum + 1e-9)) * quantum, params_.fec_min, 255);
+  }
+
+  bool controller_t::update_fec(const tick_input_t &input, signals_t &signals) {
+    const auto &tuning = params_.tuning;
+    const auto now = input.now_ms;
+    const auto cap = std::min(fec_cap(), floor_fec_cap());
+    const auto previous = fec_;
+    const int quantum = std::max(1, tuning.fec_quantum);
+    const auto hangover = hangover_ms_;
+    const double random_loss = random_loss_;
     random_loss_history_.emplace_back(now, random_loss);
     while (!random_loss_history_.empty() && random_loss_history_.front().first <= now - tuning.fec_down_hold_ms) {
       random_loss_history_.pop_front();
@@ -510,11 +557,12 @@ namespace abr {
 
     update_loss(input, signals);
     update_rtt(input, signals);
+    attribute_loss(input, signals);
     decision.action = update_wire(input, signals);
     decision.fec_changed = update_fec(input, signals);
 
     const auto target = compute_bitrate();
-    const auto min_change = static_cast<int>(params_.tuning.min_bitrate_change * params_.max_bitrate_kbps);
+    const auto min_change = saturate_int(params_.tuning.min_bitrate_change * params_.max_bitrate_kbps);
     if (target < bitrate_kbps_ ||
         (target > bitrate_kbps_ && (target - bitrate_kbps_ >= min_change || target == params_.max_bitrate_kbps))) {
       decision.bitrate_changed = true;
@@ -525,7 +573,7 @@ namespace abr {
 
     decision.bitrate_kbps = bitrate_kbps_;
     decision.fec_percentage = fec_;
-    decision.wire_budget_kbps = static_cast<int>(std::lround(wire_));
+    decision.wire_budget_kbps = saturate_int(std::round(wire_));
     return decision;
   }
 

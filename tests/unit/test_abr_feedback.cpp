@@ -9,13 +9,16 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <random>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -27,6 +30,7 @@
 
 namespace stream {
   std::optional<std::pair<std::uint16_t, std::string_view>> parse_control_packet(const ENetPacket &packet);
+  std::optional<std::pair<std::uint16_t, std::string_view>> split_encrypted_plaintext(const std::vector<std::uint8_t> &plaintext);
 }  // namespace stream
 
 namespace {
@@ -113,6 +117,39 @@ namespace {
   };
 
   /**
+   * @brief Files in a directory whose names start with a prefix.
+   *
+   * @param dir Directory.
+   * @param prefix File name prefix.
+   * @return Matching paths.
+   */
+  std::vector<std::filesystem::path> files_with_prefix(const std::filesystem::path &dir, const std::string &prefix) {
+    std::vector<std::filesystem::path> out;
+    std::error_code ec;
+    for (const auto &entry : std::filesystem::directory_iterator {dir, ec}) {
+      if (entry.path().filename().string().starts_with(prefix)) {
+        out.push_back(entry.path());
+      }
+    }
+    return out;
+  }
+
+  /**
+   * @brief Read a whole file into lines.
+   *
+   * @param file File.
+   * @return Lines.
+   */
+  std::vector<std::string> read_lines(const std::filesystem::path &file) {
+    std::ifstream in {file};
+    std::vector<std::string> lines;
+    for (std::string line; std::getline(in, line);) {
+      lines.push_back(line);
+    }
+    return lines;
+  }
+
+  /**
    * @brief An estimator that has seen one ENet state.
    *
    * @param enet ENet state.
@@ -175,20 +212,6 @@ TEST(AbrFeedbackTests, LostPacketsAreClampedToTheBlock) {
   EXPECT_EQ(status.lost_packets(), 6u);
 }
 
-TEST(AbrFeedbackTests, ParsesRfiRequest) {
-  // SS_RFI_REQUEST: first, reserved, last, reserved[3] (little-endian)
-  std::array<std::uint8_t, 24> payload {};
-  payload[0] = 0x10;
-  payload[1] = 0x01;
-  payload[8] = 0x20;
-  payload[9] = 0x01;
-  const auto range = abr::parse_rfi_request({reinterpret_cast<const char *>(payload.data()), payload.size()});
-  ASSERT_TRUE(range);
-  EXPECT_EQ(range->first, 0x110u);
-  EXPECT_EQ(range->second, 0x120u);
-  EXPECT_FALSE(abr::parse_rfi_request({reinterpret_cast<const char *>(payload.data()), 11}));
-}
-
 TEST(AbrFeedbackTests, AccumulatorAggregatesAndResets) {
   abr::feedback_accumulator_t accumulator;
   accumulator.add_fec_status(*abr::parse_frame_fec_status(view(fec_status_payload(1, 2, 40, 8, 39, 7, 20))));
@@ -213,9 +236,8 @@ TEST(AbrFeedbackTests, AccumulatorAggregatesAndResets) {
   EXPECT_EQ(empty.idr_requests, 0u);
 }
 
-TEST(AbrFeedbackTests, ControlPacketCarriesFrameFecStatus) {
-  // An unencrypted ENet control message: little-endian type (NVCTL_ENET_PACKET_HEADER_V1), then the
-  // payload. Encrypted messages reach the same handler with the payload after type and length.
+TEST(AbrFeedbackTests, UnencryptedControlPacketYieldsTheFrameFecStatusPayload) {
+  // An unencrypted ENet control message: little-endian type, then the payload
   const auto payload = fec_status_payload(9, 1, 20, 4, 20, 3, 20);
   std::vector<std::uint8_t> wire {0x02, 0x55};
   wire.insert(wire.end(), payload.begin(), payload.end());
@@ -229,6 +251,58 @@ TEST(AbrFeedbackTests, ControlPacketCarriesFrameFecStatus) {
   ASSERT_TRUE(status);
   EXPECT_EQ(status->frame_index, 9u);
   EXPECT_EQ(status->lost_packets(), 1u);
+}
+
+TEST(AbrFeedbackTests, DecryptedControlMessageYieldsTheFrameFecStatusPayload) {
+  // An encrypted control message (SS_ENC_CONTROL_V2) decrypts to type, length, payload; the
+  // handler gets the payload after both
+  const auto payload = fec_status_payload(11, 2, 20, 4, 19, 3, 20);
+  std::vector<std::uint8_t> plaintext {0x02, 0x55, static_cast<std::uint8_t>(payload.size()), 0x00};
+  plaintext.insert(plaintext.end(), payload.begin(), payload.end());
+
+  const auto message = stream::split_encrypted_plaintext(plaintext);
+  ASSERT_TRUE(message);
+  EXPECT_EQ(message->first, abr::frame_fec_status_type);
+  const auto status = abr::parse_frame_fec_status(message->second);
+  ASSERT_TRUE(status);
+  EXPECT_EQ(status->frame_index, 11u);
+  EXPECT_EQ(status->lost_packets(), 2u);
+
+  // A truncated plaintext never reaches the handler; a short payload is rejected by the parser
+  EXPECT_FALSE(stream::split_encrypted_plaintext({0x02, 0x55, 0x15}));
+  plaintext.resize(4 + abr::frame_fec_status_size - 1);
+  const auto short_message = stream::split_encrypted_plaintext(plaintext);
+  ASSERT_TRUE(short_message);
+  EXPECT_FALSE(abr::parse_frame_fec_status(short_message->second));
+}
+
+TEST(AbrFeedbackTests, CountersSaturateAndReportsAreCappedPerTick) {
+  std::uint32_t counter = std::numeric_limits<std::uint32_t>::max() - 5;
+  abr::add_saturating(counter, 3);
+  EXPECT_EQ(counter, std::numeric_limits<std::uint32_t>::max() - 2);
+  abr::add_saturating(counter, 10);
+  EXPECT_EQ(counter, std::numeric_limits<std::uint32_t>::max());
+  abr::add_saturating(counter, std::numeric_limits<std::uint32_t>::max());
+  EXPECT_EQ(counter, std::numeric_limits<std::uint32_t>::max());
+
+  // A flood of the largest possible reports: only the first max_fec_reports_per_tick count
+  abr::frame_fec_status_t worst;
+  worst.total_data_packets = 0xFFFF;
+  worst.total_parity_packets = 0xFFFF;
+  abr::feedback_accumulator_t acc;
+  for (std::uint32_t i = 0; i < 3 * abr::max_fec_reports_per_tick; ++i) {
+    acc.add_fec_status(worst);
+  }
+  abr::tick_input_t input;
+  acc.drain_into(input);
+  EXPECT_EQ(input.blocks_reported, abr::max_fec_reports_per_tick);
+  EXPECT_EQ(input.blocks_unrecoverable, abr::max_fec_reports_per_tick);
+  EXPECT_EQ(input.packets_lost, abr::max_fec_reports_per_tick * (2u * 0xFFFF));
+
+  // The next tick counts again
+  acc.add_fec_status(worst);
+  acc.drain_into(input);
+  EXPECT_EQ(input.blocks_reported, 1u);
 }
 
 TEST(AbrFeedbackTests, RecoversRawRttFromEnetSmoothing) {
@@ -336,6 +410,14 @@ TEST(AbrFeedbackTests, RandomAckBurstsStayWithinTheSamplesEnetHasSeen) {
   EXPECT_GT(fallbacks, 10'000);
 }
 
+TEST(AbrFeedbackTests, PacingHandlesAHugeClientBitrate) {
+  // The wire ceiling is computed from the client's bitrate in 64 bits; it must not wrap
+  const std::int64_t ceiling = static_cast<std::int64_t>(std::numeric_limits<int>::max()) * 355 / 100;
+  const auto packets = abr::pacing_packets_per_ms(100, ceiling, 1292);
+  EXPECT_EQ(packets, static_cast<std::size_t>(2 * static_cast<std::uint64_t>(ceiling) / (1292 * 8)));
+  EXPECT_EQ(abr::pacing_packets_per_ms(100, -5, 1292), 100'000u / (1292 * 8));
+}
+
 TEST(AbrFeedbackTests, PacingMatchesUpstreamWhenDisabled) {
   for (std::size_t blocksize : {1024u + 16u, 1292u, 1500u}) {
     const std::size_t upstream = std::giga::num * 80 / 100 / 1000 / blocksize / 8;
@@ -354,6 +436,7 @@ TEST(AbrFeedbackTests, PacingUsesConfiguredRateWithFloor) {
 
 TEST(AbrLinkTests, AppliesOnlyNewTargets) {
   abr::encoder_link_t link;
+  abr::apply_state_t state;
   int current = 15'000;
   int calls = 0;
   auto set = [&](int kbps) {
@@ -361,21 +444,22 @@ TEST(AbrLinkTests, AppliesOnlyNewTargets) {
     return kbps > 0;
   };
 
-  EXPECT_EQ(abr::apply_encoder_target(link, current, set), abr::apply_result_e::none);
+  EXPECT_EQ(abr::apply_encoder_target(link, state, current, 15'000, set), abr::apply_result_e::none);
   link.target_kbps = 15'000;
-  EXPECT_EQ(abr::apply_encoder_target(link, current, set), abr::apply_result_e::none);
+  EXPECT_EQ(abr::apply_encoder_target(link, state, current, 15'000, set), abr::apply_result_e::none);
   EXPECT_EQ(calls, 0);
 
   link.target_kbps = 12'000;
-  EXPECT_EQ(abr::apply_encoder_target(link, current, set), abr::apply_result_e::applied);
+  EXPECT_EQ(abr::apply_encoder_target(link, state, current, 15'000, set), abr::apply_result_e::applied);
   EXPECT_EQ(current, 12'000);
   EXPECT_EQ(link.applied_kbps.load(), 12'000);
-  EXPECT_EQ(abr::apply_encoder_target(link, current, set), abr::apply_result_e::none);
+  EXPECT_EQ(abr::apply_encoder_target(link, state, current, 15'000, set), abr::apply_result_e::none);
   EXPECT_EQ(calls, 1);
 }
 
-TEST(AbrLinkTests, MarksUnsupportedOnceAndStops) {
+TEST(AbrLinkTests, FirstFailureMarksUnsupportedAtTheInitialBitrate) {
   abr::encoder_link_t link;
+  abr::apply_state_t state;
   int current = 15'000;
   int calls = 0;
   auto reject = [&](int) {
@@ -384,13 +468,105 @@ TEST(AbrLinkTests, MarksUnsupportedOnceAndStops) {
   };
 
   link.target_kbps = 10'000;
-  EXPECT_EQ(abr::apply_encoder_target(link, current, reject), abr::apply_result_e::unsupported);
+  EXPECT_EQ(abr::apply_encoder_target(link, state, current, 15'000, reject), abr::apply_result_e::unsupported);
   EXPECT_TRUE(link.unsupported.load());
   EXPECT_EQ(current, 15'000);
+  EXPECT_EQ(link.applied_kbps.load(), 15'000);
 
   link.target_kbps = 9'000;
-  EXPECT_EQ(abr::apply_encoder_target(link, current, reject), abr::apply_result_e::none);
+  EXPECT_EQ(abr::apply_encoder_target(link, state, current, 15'000, reject), abr::apply_result_e::none);
   EXPECT_EQ(calls, 1);
+}
+
+TEST(AbrLinkTests, FailureAfterASuccessRetriesWithBackoffThenRestoresTheInitialBitrate) {
+  abr::encoder_link_t link;
+  abr::apply_state_t state;
+  int current = 15'000;
+  bool fail = false;
+  std::vector<int> calls;
+  auto set = [&](int kbps) {
+    calls.push_back(kbps);
+    return !fail || kbps == 15'000;  // the creation bitrate can still be restored
+  };
+
+  link.target_kbps = 8'000;
+  ASSERT_EQ(abr::apply_encoder_target(link, state, current, 15'000, set), abr::apply_result_e::applied);
+  ASSERT_EQ(current, 8'000);
+
+  // From now on every change fails: retried after 15, 30, 60 frames, never latched early
+  fail = true;
+  link.target_kbps = 6'000;
+  std::vector<int> attempts_at;
+  abr::apply_result_e last = abr::apply_result_e::none;
+  for (int frame = 0; frame < 200 && !link.unsupported.load(); ++frame) {
+    const auto before = calls.size();
+    last = abr::apply_encoder_target(link, state, current, 15'000, set);
+    if (calls.size() != before) {
+      attempts_at.push_back(frame);
+    }
+    if (!link.unsupported.load()) {
+      EXPECT_EQ(current, 8'000) << "frame " << frame;
+    }
+  }
+  ASSERT_EQ(attempts_at.size(), static_cast<std::size_t>(abr::apply_max_failures));
+  EXPECT_EQ(attempts_at[1] - attempts_at[0], 16);
+  EXPECT_EQ(attempts_at[2] - attempts_at[1], 31);
+  EXPECT_EQ(attempts_at[3] - attempts_at[2], 61);
+
+  // Then it gives up: back to the creation bitrate, confirmed by the encoder, and the link
+  // reports where the encoder really is
+  EXPECT_EQ(last, abr::apply_result_e::unsupported);
+  EXPECT_EQ(calls.back(), 15'000);
+  EXPECT_EQ(current, 15'000);
+  EXPECT_EQ(link.applied_kbps.load(), 15'000);
+}
+
+TEST(AbrLinkTests, UnrestorableEncoderIsReportedAtItsLastAppliedBitrate) {
+  abr::encoder_link_t link;
+  abr::apply_state_t state;
+  int current = 15'000;
+  bool fail = false;
+  auto set = [&](int) {
+    return !fail;
+  };
+
+  link.target_kbps = 8'000;
+  ASSERT_EQ(abr::apply_encoder_target(link, state, current, 15'000, set), abr::apply_result_e::applied);
+  fail = true;
+  link.target_kbps = 6'000;
+  for (int frame = 0; frame < 200 && !link.unsupported.load(); ++frame) {
+    abr::apply_encoder_target(link, state, current, 15'000, set);
+  }
+  ASSERT_TRUE(link.unsupported.load());
+  EXPECT_EQ(current, 8'000);
+  EXPECT_EQ(link.applied_kbps.load(), 8'000);
+}
+
+TEST(AbrLinkTests, ATransientFailureRecovers) {
+  abr::encoder_link_t link;
+  abr::apply_state_t state;
+  int current = 15'000;
+  int failures_left = 0;
+  auto set = [&](int) {
+    if (failures_left > 0) {
+      --failures_left;
+      return false;
+    }
+    return true;
+  };
+
+  link.target_kbps = 8'000;
+  ASSERT_EQ(abr::apply_encoder_target(link, state, current, 15'000, set), abr::apply_result_e::applied);
+  failures_left = 2;
+  link.target_kbps = 6'000;
+  int frames = 0;
+  while (current != 6'000 && frames < 200) {
+    abr::apply_encoder_target(link, state, current, 15'000, set);
+    ++frames;
+  }
+  EXPECT_EQ(current, 6'000);
+  EXPECT_FALSE(link.unsupported.load());
+  EXPECT_EQ(link.applied_kbps.load(), 6'000);
 }
 
 TEST(AbrSessionTests, MakeParamsFallsBackToConfiguredFec) {
@@ -412,9 +588,33 @@ TEST(AbrSessionTests, MakeParamsFallsBackToConfiguredFec) {
   EXPECT_EQ(inverted.fec_max, 30);
 }
 
+TEST(AbrSessionTests, MakeParamsClampsAHugeClientBitrate) {
+  const auto params = abr::make_params(std::numeric_limits<int>::max(), 2'000, 255, 0, 255);
+  EXPECT_EQ(params.max_bitrate_kbps, abr::max_session_bitrate_kbps);
+  EXPECT_EQ(abr::make_params(-5, 2'000, 20, -1, -1).max_bitrate_kbps, 1);
+
+  // The controller works across the whole clamped range: no overflow in any reported value
+  abr::controller_t controller {params, 0};
+  abr::tick_input_t input;
+  for (int i = 1; i <= 50; ++i) {
+    input.now_ms = i * 100;
+    input.packets_sent = 1'000'000;
+    input.packets_lost = i > 30 ? 400'000 : 0;
+    input.rtt_valid = true;
+    input.rtt_sample_ms = i > 30 ? 300 : 20;
+    input.srtt_ms = input.rtt_sample_ms;
+    const auto d = controller.update(input);
+    ASSERT_GE(d.bitrate_kbps, params.min_bitrate_kbps);
+    ASSERT_LE(d.bitrate_kbps, params.max_bitrate_kbps);
+    ASSERT_GT(d.wire_budget_kbps, 0);
+    ASSERT_LE(d.wire_budget_kbps, static_cast<int>(controller.wire_max_kbps()) + 1);
+  }
+}
+
 TEST(AbrSessionTests, MetricsFilePath) {
   EXPECT_EQ(abr::metrics_file_path("", 7, 1000), "");
-  EXPECT_EQ(abr::metrics_file_path("/tmp/run.csv", 7, 1000), "/tmp/run.csv");
+  // A .csv path is a name pattern: every session still gets its own file
+  EXPECT_EQ(std::filesystem::path {abr::metrics_file_path("/tmp/run.csv", 7, 1000)}, std::filesystem::path {"/tmp"} / "run_7_1000.csv");
   EXPECT_EQ(std::filesystem::path {abr::metrics_file_path("/tmp/abr", 7, 1000)}, std::filesystem::path {"/tmp/abr"} / "abr_7_1000.csv");
 }
 
@@ -454,7 +654,7 @@ TEST(AbrSessionTests, TicksPublishFecAndBitrateAndWriteMetrics) {
     EXPECT_GT(state.link()->target_kbps.load(), 0);
     EXPECT_LT(state.link()->target_kbps.load(), 14'988);
 
-    // An encoder that cannot change its bitrate puts the controller back to the ceiling
+    // An encoder that never applied a change is fixed at its initial bitrate, the ceiling
     state.link()->unsupported = true;
     now += abr::stream_state_t::tick_interval_ms;
     const auto decision = state.tick(now, true, srtt, 5);
@@ -462,31 +662,103 @@ TEST(AbrSessionTests, TicksPublishFecAndBitrateAndWriteMetrics) {
     EXPECT_LE(state.fec_percentage(), 20);
   }
 
-  std::ifstream in {file};
-  ASSERT_TRUE(in.is_open());
-  std::string line;
-  std::getline(in, line);
-  EXPECT_EQ(line, abr::metrics_csv_header());
-  int rows = 0;
-  while (std::getline(in, line)) {
-    ++rows;
-  }
-  EXPECT_EQ(rows, 62);
-  in.close();
+  // The writer thread wrote every row after the header, to this session's own file
+  const auto written = files_with_prefix(dir, "metrics_42_");
+  ASSERT_EQ(written.size(), 1u);
+  const auto lines = read_lines(written.front());
+  ASSERT_FALSE(lines.empty());
+  EXPECT_EQ(lines.front(), abr::metrics_csv_header());
+  EXPECT_EQ(lines.size(), 63u);
 
-  // Appending to an existing file does not repeat the header
+  // A second session with the same path writes its own file, with its own header
   {
     abr::stream_state_t state {abr::make_params(14'988, 2'000, 20, -1, -1), file.string(), 43};
     state.tick(5'000, false, 0, 0);
   }
-  std::ifstream again {file};
-  int headers = 0;
-  while (std::getline(again, line)) {
-    headers += line == abr::metrics_csv_header() ? 1 : 0;
-  }
-  EXPECT_EQ(headers, 1);
-  again.close();
+  const auto second = files_with_prefix(dir, "metrics_43_");
+  ASSERT_EQ(second.size(), 1u);
+  const auto second_lines = read_lines(second.front());
+  ASSERT_EQ(second_lines.size(), 2u);
+  EXPECT_EQ(second_lines.front(), abr::metrics_csv_header());
+  EXPECT_EQ(read_lines(written.front()).size(), 63u);
 
+  std::filesystem::remove_all(dir);
+}
+
+TEST(AbrSessionTests, FixedEncoderAfterAFailedChangeReportsTheAppliedBitrate) {
+  abr::stream_state_t state {abr::make_params(14'988, 2'000, 20, 10, 40), "", 44};
+  std::int64_t now = 1'000;
+  state.tick(now, true, 30, 3);
+
+  // The encoder applied 8 Mbps, then a later change kept failing and the link gave up there
+  state.link()->applied_kbps = 8'000;
+  state.link()->unsupported = true;
+  now += abr::stream_state_t::tick_interval_ms;
+  const auto decision = state.tick(now, true, 30, 3);
+  EXPECT_EQ(decision.bitrate_kbps, 8'000);
+  // FEC is sized from 8 Mbps: up to the wire ceiling (14 988 x 1.2), within abr_fec_max
+  EXPECT_LE(decision.bitrate_kbps * (100 + decision.fec_percentage), 14'988 * 120);
+  EXPECT_EQ(decision.wire_budget_kbps, 8'000 * 140 / 100);
+}
+
+TEST(AbrSessionTests, MetricsWriterRefusesANonRegularTarget) {
+  const auto dir = std::filesystem::temp_directory_path() / "sunshine_abr_writer_dir_test";  // NOSONAR(cpp:S5443): safe for tests
+  std::filesystem::remove_all(dir);
+  const auto target = dir / "taken.csv";
+  std::filesystem::create_directories(target);  // a directory where the file would go
+  {
+    abr::metrics_writer_t writer {target.string()};
+    int accepted = 0;
+    for (int i = 0; i < 200; ++i) {
+      accepted += writer.push("1,2,3") ? 1 : 0;
+      std::this_thread::sleep_for(std::chrono::milliseconds {1});
+    }
+    EXPECT_LT(accepted, 200);
+    EXPECT_GT(writer.dropped(), 0u);
+  }
+  EXPECT_TRUE(std::filesystem::is_directory(target));
+  EXPECT_TRUE(std::filesystem::is_empty(target));
+  std::filesystem::remove_all(dir);
+}
+
+TEST(AbrSessionTests, MetricsWriterStopsAtItsSizeCap) {
+  const auto dir = std::filesystem::temp_directory_path() / "sunshine_abr_writer_cap_test";  // NOSONAR(cpp:S5443): safe for tests
+  std::filesystem::remove_all(dir);
+  const auto file = dir / "capped.csv";
+  const std::string row(99, 'x');  // 100 bytes with the newline
+  std::uint64_t dropped = 0;
+  {
+    abr::metrics_writer_t writer {file.string(), 10'000, abr::metrics_csv_header().size() + 1 + 10 * 100};
+    for (int i = 0; i < 50; ++i) {
+      writer.push(row);
+    }
+    // Rows past the cap are dropped by the writer thread; the destructor drains the queue
+    std::this_thread::sleep_for(std::chrono::milliseconds {50});
+    dropped = writer.dropped();
+  }
+  EXPECT_EQ(read_lines(file).size(), 11u);
+  EXPECT_LE(std::filesystem::file_size(file), abr::metrics_csv_header().size() + 1 + 10 * 100);
+  EXPECT_GE(dropped, 1u);
+  std::filesystem::remove_all(dir);
+}
+
+TEST(AbrSessionTests, MetricsWriterDropsAndCountsWhenTheQueueIsFull) {
+  const auto dir = std::filesystem::temp_directory_path() / "sunshine_abr_writer_queue_test";  // NOSONAR(cpp:S5443): safe for tests
+  std::filesystem::remove_all(dir);
+  const auto file = dir / "queue.csv";
+  std::uint64_t pushed = 0;
+  std::uint64_t dropped = 0;
+  {
+    // A one-row queue: a burst faster than the writer drains must drop, never block
+    abr::metrics_writer_t writer {file.string(), 1};
+    for (int i = 0; i < 10'000; ++i) {
+      pushed += writer.push(std::to_string(i)) ? 1 : 0;
+    }
+    dropped = writer.dropped();
+  }
+  EXPECT_EQ(pushed + dropped, 10'000u);
+  EXPECT_GT(dropped, 0u);
+  EXPECT_EQ(read_lines(file).size(), pushed + 1);
   std::filesystem::remove_all(dir);
 }
 

@@ -114,7 +114,7 @@
     "abr_fec_min": "Adaptive FEC Minimum",
     "abr_fec_min_desc": "Lowest FEC percentage adaptive FEC may choose. Adaptive FEC is active when the minimum is lower than the maximum. FEC overhead is taken out of the video bitrate. -1 uses the FEC Percentage setting.",
     "abr_metrics_path": "Adaptive Bitrate Metrics",
-    "abr_metrics_path_desc": "Optional CSV with one row per controller tick. A path ending in .csv is appended to; any other path is a directory with one file per session. Relative paths are under the configuration directory.",
+    "abr_metrics_path_desc": "Optional CSV with one row per controller tick, one file per session (at most 64 MiB). A path ending in .csv is a name pattern (name_<session>_<time>.csv); any other path is a directory. Relative paths are under the configuration directory.",
     "abr_min_kbps": "Adaptive Bitrate Minimum (Kbps)",
     "abr_min_kbps_desc": "Lowest video bitrate adaptive bitrate may choose.",
     "adapter_name": "Adapter Name",
