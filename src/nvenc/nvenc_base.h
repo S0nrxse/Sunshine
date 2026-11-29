@@ -231,15 +231,17 @@ namespace NVENC_NAMESPACE {
      * @param ref_frames_option Codec-specific reference-frame option.
      * @param list0_option Codec-specific list-zero option.
      * @param default_count Default reference-frame count.
-     * @param requested_count Client-requested reference-frame count.
+     * @param requested_count Client-requested reference-frame count (0: the host decides).
      * @param encode_guid Selected codec GUID.
+     * @param rfi_dpb_frames Sunshine-NOAH `noah_rfi_dpb_frames`: DPB size when the host decides, or 0 for `default_count`.
      */
     void configure_reference_frames(
       std::uint32_t &ref_frames_option,
       NV_ENC_NUM_REF_FRAMES &list0_option,
       std::uint32_t default_count,
       int requested_count,
-      const GUID &encode_guid
+      const GUID &encode_guid,
+      int rfi_dpb_frames = 0
     );
 
     /**

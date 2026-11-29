@@ -64,6 +64,13 @@ const config = ref(props.config)
       <div class="form-text">{{ $t('config.noah_pacing_mbps_desc') }}</div>
     </div>
 
+    <!-- Sunshine-NOAH: RFI reference frames -->
+    <div class="mb-3">
+      <label for="noah_rfi_dpb_frames" class="form-label">{{ $t('config.noah_rfi_dpb_frames') }}</label>
+      <input type="number" class="form-control" id="noah_rfi_dpb_frames" placeholder="0" min="0" max="16" v-model="config.noah_rfi_dpb_frames" />
+      <div class="form-text">{{ $t('config.noah_rfi_dpb_frames_desc') }}</div>
+    </div>
+
     <!-- Quantization Parameter -->
     <div class="mb-3">
       <label for="qp" class="form-label">{{ $t('config.qp') }}</label>

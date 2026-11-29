@@ -290,8 +290,16 @@ namespace NVENC_NAMESPACE {
     NV_ENC_NUM_REF_FRAMES &list0_option,
     std::uint32_t default_count,
     int requested_count,
-    const GUID &encode_guid
+    const GUID &encode_guid,
+    int rfi_dpb_frames
   ) {
+    // A client that supports RFI sends 0 ("up to the codec maximum"). Sunshine-NOAH's
+    // noah_rfi_dpb_frames can then keep more frames, so that RFI covers longer loss bursts:
+    // an RFI range (lost frame to the last encoded one) of DPB size or more falls back to an IDR.
+    // AV1 (default 8, its reference slots) keeps its default.
+    if (requested_count <= 0 && rfi_dpb_frames > 0 && default_count < 8) {
+      default_count = static_cast<std::uint32_t>(rfi_dpb_frames);
+    }
     ref_frames_option = requested_count > 0 ? static_cast<std::uint32_t>(requested_count) : default_count;
     if (ref_frames_option > 0U && !get_encoder_cap(encode_guid, NV_ENC_CAPS_SUPPORT_MULTIPLE_REF_FRAMES)) {
       ref_frames_option = 1;
@@ -373,7 +381,7 @@ namespace NVENC_NAMESPACE {
     format_config.entropyCodingMode = config.h264_cavlc || !get_encoder_cap(encode_guid, NV_ENC_CAPS_SUPPORT_CABAC) ?
                                         NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC :
                                         NV_ENC_H264_ENTROPY_CODING_MODE_CABAC;
-    configure_reference_frames(format_config.maxNumRefFrames, format_config.numRefL0, 5, client_config.numRefFrames, encode_guid);
+    configure_reference_frames(format_config.maxNumRefFrames, format_config.numRefL0, 5, client_config.numRefFrames, encode_guid, config.rfi_dpb_frames);
 
     if (config.enable_min_qp) {
       enc_config.rcParams.enableMinQP = 1;
@@ -409,7 +417,7 @@ namespace NVENC_NAMESPACE {
       format_config.pixelBitDepthMinus8 = 2;
 #endif
     }
-    configure_reference_frames(format_config.maxNumRefFramesInDPB, format_config.numRefL0, 5, client_config.numRefFrames, encode_guid);
+    configure_reference_frames(format_config.maxNumRefFramesInDPB, format_config.numRefL0, 5, client_config.numRefFrames, encode_guid, config.rfi_dpb_frames);
 
     if (config.enable_min_qp) {
       enc_config.rcParams.enableMinQP = 1;
