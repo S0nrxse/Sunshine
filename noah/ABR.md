@@ -113,6 +113,9 @@ u8  multiFecBlockCount
     longer inflated. The host sends only reliable control messages, and the throttled reliable window always
     allows at least one MTU in flight, so this cannot hold back a control message.
   - Cost: `QueryPerformanceCounter()` is tens of nanoseconds, called a few times per `enet_host_service()`.
+  - Measured: `noah/bench/results/enetclock-20261128.md`. On S4 the idle RTT samples are continuous (p5 28, p50 31,
+    p95 34 ms on a ~32 ms path) instead of stepped, the base RTT is 25-27 ms, the wire budget is back at ≥ 90%
+    of `W_max` 4.35 s after capacity returns, and the stream behaves as before (no timeouts, same CPU).
 - The RTT includes the client's ACK scheduling (its control receive thread). This adds a few ms of noise but
   does not bias the queueing-delay signal, which is relative to the minimum.
 
