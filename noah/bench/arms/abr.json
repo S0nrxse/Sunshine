@@ -1,11 +1,9 @@
 {
-  "description": "Fork (noah/main) with adaptive bitrate and FEC 10-40%, per-run metrics CSV",
-  "ref": "noah/main@dc0d5a00",
-  "build": "dc0d5a00a5",
+  "description": "Fork (noah/main) with ABR on; FEC fixed at fec_percentage (20%, the code default since tune2: no FEC overrides), per-run metrics CSV",
+  "ref": "noah/main@69446b86",
+  "build": "69446b862a",
   "overrides": {
     "abr_enabled": "enabled",
-    "abr_fec_min": 10,
-    "abr_fec_max": 40,
     "abr_metrics_path": "D:\\sunshine-noah\\bench-results\\{session}\\{arm}"
   }
 }

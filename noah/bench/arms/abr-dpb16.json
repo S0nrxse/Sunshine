@@ -1,0 +1,10 @@
+{
+  "description": "As abr, plus noah_rfi_dpb_frames = 16 (a larger NVENC DPB, so more RFIs are honoured instead of becoming IDRs)",
+  "ref": "noah/main@69446b86",
+  "build": "69446b862a",
+  "overrides": {
+    "abr_enabled": "enabled",
+    "abr_metrics_path": "D:\\sunshine-noah\\bench-results\\{session}\\{arm}",
+    "noah_rfi_dpb_frames": 16
+  }
+}
