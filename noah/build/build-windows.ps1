@@ -40,6 +40,7 @@ param(
   [switch]$Clean,                        # delete the CMake build tree first
   [switch]$NoCcache,                     # bypass ccache (true cold-build timing)
   [switch]$ForceWeb,                     # rebuild the web UI even if its inputs are unchanged
+  [switch]$NoEnetQpc,                    # build ENet's Windows clock as upstream (-DSUNSHINE_NOAH_ENET_QPC=OFF); build id <sha>-noqpc
   [int]$Jobs = 12,
   [int]$LockWaitMinutes = 120,
   [string]$Agent = 'build',
@@ -51,7 +52,8 @@ $ErrorActionPreference = 'Stop'
 
 $src = Join-Path $NoahRoot 'src'
 # Separate trees for -Tests, so alternating agents do not flip BUILD_TESTS and reconfigure.
-$buildTree = Join-Path $NoahRoot ('cmake-build-' + $BuildType.ToLower() + $(if ($Tests) { '-tests' } else { '' }))
+# Same for -NoEnetQpc, which also gets its own build id, so both clocks of one commit can coexist.
+$buildTree = Join-Path $NoahRoot ('cmake-build-' + $BuildType.ToLower() + $(if ($Tests) { '-tests' } else { '' }) + $(if ($NoEnetQpc) { '-noqpc' } else { '' }))
 $bash = Join-Path $NoahMsys2 'usr\bin\bash.exe'
 if (-not (Test-Path $bash)) { throw "MSYS2 not found at $NoahMsys2; run setup-toolchain.ps1" }
 if (-not (Test-Path (Join-Path $NodeDir 'node.exe'))) { throw "Node.js not found at $NodeDir; run setup-toolchain.ps1" }
@@ -128,6 +130,7 @@ exit 1
   $refKind, $sha = $resolved[0], $resolved[1]
   $shortSha = $sha.Substring(0, 10)
   $buildId = if ($BuildType -eq 'Release') { $shortSha } else { "$shortSha-$($BuildType.ToLower())" }
+  if ($NoEnetQpc) { $buildId += '-noqpc' }
   Write-Host "ref '$Ref' -> $refKind $sha (build id $buildId)"
 
   $checkout = @"
@@ -174,7 +177,10 @@ if [ -n "`$dirty" ]; then echo "source tree not clean after checkout:"; echo "`$
     '-DDOTNET_EXECUTABLE=OFF',
     '-DCMAKE_C_COMPILER_LAUNCHER=ccache',
     '-DCMAKE_CXX_COMPILER_LAUNCHER=ccache',
-    "-DNPM=$npm"
+    "-DNPM=$npm",
+    # Always explicit, so a tree never keeps a previous value in its cache. Refs without the
+    # option (the upstream tag, older fork commits) ignore it with a CMake warning.
+    "-DSUNSHINE_NOAH_ENET_QPC=$(if ($NoEnetQpc) { 'OFF' } else { 'ON' })"
   )
   $configureKey = ($cmakeArgs + "version=$Version") -join ' '
   $configureStamp = Join-Path $buildTree '.noah-configure'

@@ -1802,6 +1802,7 @@ namespace config {
       stream.abr_metrics_path = (platf::appdata() / stream.abr_metrics_path).string();
     }
     int_between_f(vars, "noah_pacing_mbps", stream.noah_pacing_mbps, {0, 100'000});
+    int_between_f(vars, "noah_rfi_dpb_frames", video.nv.rfi_dpb_frames, {0, 16});
 
     map_int_int_f(vars, "keybindings"s, input.keybindings);
 

@@ -252,6 +252,8 @@
     "ds4_back_as_touchpad_click_desc": "When using PlayStation-style gamepad emulation, map Back/Select to Touchpad Click",
     "noah_pacing_mbps": "Video Send Pacing (Mbps)",
     "noah_pacing_mbps_desc": "Pace video packets at this rate so each frame is spread over time instead of sent as one burst, which can reduce loss on weak Wi-Fi. Never lower than twice the session's video bitrate. 0 keeps the default pacing (about 800 Mbps).",
+    "noah_rfi_dpb_frames": "RFI Reference Frames (NVENC)",
+    "noah_rfi_dpb_frames_desc": "NVENC H.264/HEVC: frames kept for reference frame invalidation when the client lets the host choose (all Moonlight clients that support RFI). A loss burst spanning this many frames or more needs a keyframe instead of an RFI. 0 keeps the default of 5.",
     "virtualhid_randomize_mac": "Randomize virtual controller MAC",
     "virtualhid_randomize_mac_desc": "Use a random MAC address for PlayStation-style virtual controllers instead of one based on the controller index. This avoids mixing per-controller settings when controllers are swapped on the client.",
     "encoder": "Force a Specific Encoder",

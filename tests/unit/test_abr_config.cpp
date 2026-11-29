@@ -11,6 +11,8 @@
 #include <string>
 
 // local includes
+#include <src/abr/abr_controller.h>
+#include <src/abr/abr_session.h>
 #include <src/config.h>
 
 namespace {
@@ -65,6 +67,40 @@ TEST_F(AbrConfigTest, DefaultsKeepUpstreamBehavior) {
   EXPECT_FALSE(config::stream.abr_enabled);
   EXPECT_EQ(config::stream.noah_pacing_mbps, 0);
   EXPECT_EQ(config::stream.fec_percentage, 20);
+}
+
+TEST_F(AbrConfigTest, AbrEnabledAloneFixesFecAtTheConfiguredPercentage) {
+  // Tuning round 2 (noah/bench/results/ab-20261129.md, section 8): fixed FEC beat 10-40% on every
+  // measured axis. It is the default: abr_fec_min and abr_fec_max fall back to fec_percentage.
+  config::apply_config_for_test("abr_enabled = enabled\n");
+  ASSERT_TRUE(config::stream.abr_enabled);
+  EXPECT_EQ(config::stream.abr_fec_min, -1);
+  EXPECT_EQ(config::stream.abr_fec_max, -1);
+  const auto params = abr::make_params(14'988, config::stream.abr_min_kbps, config::stream.fec_percentage, config::stream.abr_fec_min, config::stream.abr_fec_max);
+  EXPECT_EQ(params.fec_min, 20);
+  EXPECT_EQ(params.fec_max, 20);
+
+  // Heavy random loss does not move FEC away from 20%
+  abr::controller_t controller {params, 0};
+  abr::tick_input_t input;
+  for (int i = 1; i <= 100; ++i) {
+    input.now_ms = i * 100;
+    input.packets_sent = 160;
+    input.packets_lost = 30;
+    input.blocks_reported = 1;
+    input.rtt_valid = true;
+    input.rtt_sample_ms = 30;
+    input.srtt_ms = 30;
+    ASSERT_EQ(controller.update(input).fec_percentage, 20);
+  }
+}
+
+TEST_F(AbrConfigTest, RfiDpbFramesDefaultsToUpstreamAndParses) {
+  EXPECT_EQ(nvenc::nvenc_config {}.rfi_dpb_frames, 0);
+  config::apply_config_for_test("noah_rfi_dpb_frames = 16\n");
+  EXPECT_EQ(config::video.nv.rfi_dpb_frames, 16);
+  config::apply_config_for_test("noah_rfi_dpb_frames = 17\n");
+  EXPECT_LE(config::video.nv.rfi_dpb_frames, 16);
 }
 
 TEST_F(AbrConfigTest, ParsesAllOptions) {

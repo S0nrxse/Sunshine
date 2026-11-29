@@ -63,6 +63,9 @@ namespace nvenc {
 
     // Enable split-frame encoding if the gpu has multiple NVENC hardware clusters
     nvenc_split_frame_encoding split_frame_encoding = nvenc_split_frame_encoding::driver_decides;  ///< Split frame encoding.
+
+    // Sunshine-NOAH: decoded picture buffer for reference frame invalidation (noah_rfi_dpb_frames)
+    int rfi_dpb_frames = 0;  ///< H.264/HEVC DPB size when the client leaves the reference count to the host, or 0 for the default (5).
   };
 
 }  // namespace nvenc

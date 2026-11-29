@@ -2216,6 +2216,39 @@ supported on the current platform.
     </tr>
 </table>
 
+### noah_rfi_dpb_frames
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Sunshine-NOAH: NVENC H.264 and HEVC only. Size of the decoded picture buffer when the client leaves
+            the reference frame count to the host, which every Moonlight client that supports reference frame
+            invalidation (RFI) does. After a loss, the client asks for RFI. Sunshine invalidates the lost frames
+            up to the last encoded one; if that range spans this many frames or more, it sends a keyframe instead,
+            which is larger and takes longer to recover from. Each frame still references only one other frame,
+            so a larger buffer does not slow the encoder down; it raises the decoder's buffer size and may raise
+            the HEVC level. `0` keeps the upstream default of 5. Independent of [abr_enabled](#abr_enabled).
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            0
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">0-16</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            noah_rfi_dpb_frames = 16
+            @endcode</td>
+    </tr>
+</table>
+
 ### qp
 
 <table>

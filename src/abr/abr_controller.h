@@ -37,8 +37,9 @@ namespace abr {
     double delay_threshold_ms = 30.0;  ///< Queueing delay that is treated as congestion.
     double delay_heavy_ms = 100.0;  ///< Queueing delay that triggers an immediate, deeper decrease.
     double delay_clean_ms = 15.0;  ///< Queueing delay below which a tick may count as clean.
-    std::int64_t confirm_ms = 200;  ///< How long a non-immediate congestion condition must persist.
     std::int64_t rtt_short_window_ms = 200;  ///< Window for the short-term RTT minimum (filters spikes).
+    std::int64_t rtt_sustained_window_ms = 500;  ///< A `delay` cut needs the RTT minimum over this window at the delay threshold (a standing queue, not a spike).
+    std::int64_t rtt_bottleneck_window_ms = 300;  ///< The same, while sending above a bottleneck rate a queue-driven cut found.
     std::int64_t rtt_base_window_ms = 30000;  ///< Window for the base (propagation) RTT minimum.
     double beta_delay = 0.85;  ///< Multiplicative decrease for delay-driven congestion.
     double beta_delay_heavy = 0.70;  ///< Multiplicative decrease for heavy queueing delay.
@@ -48,16 +49,19 @@ namespace abr {
     std::int64_t gradient_window_ms = 300;  ///< Window for the queueing-delay gradient.
     double gradient_min = 0.05;  ///< Smallest delay gradient (ms per ms) used to estimate capacity.
     double beta_drain = 0.75;  ///< With a capacity estimate, the new budget is at most this fraction of it, to drain the queue.
+    double beta_heavy_first = 0.6;  ///< The first `delay_heavy` cut of an episode goes to at most this fraction of the delivered rate.
     double beta_min = 0.50;  ///< Deepest single decrease.
     double beta_max = 0.85;  ///< Shallowest loss-driven decrease.
     std::int64_t decrease_hold_ms = 500;  ///< Minimum spacing of decreases (also at least srtt + 200 ms).
     std::int64_t drain_window_ms = 2000;  ///< After a decrease, further decreases need non-improving signals for this long.
     double improving_ratio = 0.8;  ///< A signal improved if it fell below this fraction of its value at the last decrease.
     std::int64_t clean_hold_ms = 1000;  ///< Clean time required before the first increase.
-    std::int64_t increase_interval_ms = 500;  ///< Minimum spacing of increases.
+    std::int64_t increase_interval_ms = 500;  ///< Minimum spacing of increases while no congestion rate is remembered (capacity grew).
+    std::int64_t steady_change_interval_ms = 2000;  ///< Probes near a known congestion rate, loss-only cuts and the return after them wait this long after any change.
     double increase_step = 0.075;  ///< First increase step, as a fraction of the wire ceiling.
     double increase_accel = 1.5;  ///< Growth of the step for each consecutive clean increase.
     double increase_step_max = 0.15;  ///< Largest increase step, as a fraction of the wire ceiling.
+    int bottleneck_restart_streak = -2;  ///< Fast-ramp streak after a probe forgets the rate near a recent bottleneck (negative: smaller first steps).
     double probe_zone = 0.95;  ///< Below `probe_zone * last congestion rate`, ramp fast; above it, probe slowly.
     double probe_step = 0.02;  ///< Probe step per `probe_interval_ms`, as a fraction of the wire ceiling.
     std::int64_t probe_interval_ms = 1000;  ///< Minimum spacing of probe steps.
@@ -146,6 +150,8 @@ namespace abr {
     double short_rtt_ms = 0.0;  ///< Short-term RTT minimum.
     double queue_delay_ms = 0.0;  ///< Estimated queueing delay: short-term minimum minus base.
     double delay_gradient = 0.0;  ///< Growth of the queueing delay, in ms per ms, over the gradient window.
+    double sustained_queue_ms = 0.0;  ///< Queueing delay of the RTT minimum over the sustained window.
+    double bottleneck_queue_ms = 0.0;  ///< Queueing delay of the RTT minimum over the bottleneck window.
     double capacity_kbps = 0.0;  ///< Capacity estimated from the delay gradient when the queue grows, or 0.
     double sent_kbps = 0.0;  ///< Video send rate over the loss window.
     unsigned reasons = reason_none;  ///< Congestion reasons seen this tick (`reason_e` flags).
@@ -273,6 +279,7 @@ namespace abr {
       std::uint64_t bytes;  ///< Bytes sent.
       bool lossy;  ///< Whether the tick was lossy.
       bool congestion = false;  ///< Whether the tick's loss is attributed to congestion (excluded from FEC sizing).
+      double budget = 0.0;  ///< Wire budget the tick's packets were sent under.
     };
 
     /**
@@ -391,7 +398,6 @@ namespace abr {
     std::deque<std::pair<std::int64_t, double>> queue_history_;  ///< Recent queueing-delay estimates for the gradient.
     double loss_envelope_ = 0.0;  ///< Decaying peak loss ratio.
 
-    std::int64_t congested_since_ = -1;  ///< Start of the current congestion condition, or -1.
     std::int64_t last_dirty_ = -1;  ///< Last tick that was not clean (or the last decrease).
     std::int64_t last_decrease_ = -1;  ///< Last decrease, or -1.
     std::int64_t last_increase_ = -1;  ///< Last increase or probe step, or -1.
@@ -408,6 +414,10 @@ namespace abr {
     std::int64_t last_fec_change_ = -1;  ///< Last FEC change, or -1.
     std::int64_t last_fec_up_ = -1;  ///< Last FEC increase, or -1.
     double raw_queue_ms_ = 0.0;  ///< Queueing delay in this tick's raw RTT sample (no short-window filter).
+    double loss_only_restore_ = 0.0;  ///< Budget before the current run of loss-only cuts, or 0.
+    double bottleneck_rate_ = 0.0;  ///< Rate of the last queue-driven congestion (not forgotten by probing), or 0.
+    std::int64_t bottleneck_time_ = -1;  ///< Time of the last queue-driven congestion.
+    double budget_per_sent_ = 1.0;  ///< Wire budget per measured send rate over the loss window, at most 1 (headers, encoder overshoot).
     bool queue_up_ = false;  ///< Whether this tick's filtered or raw queueing delay is at the queueing level.
     std::int64_t hangover_ms_ = 0;  ///< This tick's loss-report hangover.
     double random_loss_ = 0.0;  ///< Random (non-congestion) loss ratio over the loss window.
