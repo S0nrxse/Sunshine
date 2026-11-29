@@ -125,14 +125,17 @@ Set `NOAH_AGENT=bench` (for example) to take locks under another agent's name.
 
 Build options (after the ref): `-BuildType RelWithDebInfo|Debug`, `-Tests` (also
 builds `test_sunshine.exe` in the build tree), `-Clean` (new build tree),
-`-NoCcache` (cold timing), `-ForceWeb`, `-Jobs N`.
+`-NoCcache` (cold timing), `-ForceWeb`, `-Jobs N`, `-NoEnetQpc` (below).
 
 Fork-wide build difference: every fork build (from `noah/main` on) compiles ENet's Windows clock from
 `QueryPerformanceCounter()` instead of `GetTickCount()` (CMake option `SUNSHINE_NOAH_ENET_QPC`, default `ON`;
 `noah/patches/README.md`). It applies whether or not `abr_enabled` is set, so a fork build with ABR disabled is
 not byte-for-byte upstream in its ENet timing. The baseline build of the upstream tag has no `noah/` directory and
-is unaffected. To build without it, configure with `-DSUNSHINE_NOAH_ENET_QPC=OFF`; `build-windows.ps1` does not pass
-the option today.
+is unaffected. To build without it, pass `-NoEnetQpc`: `noah/build/pc.sh build <ref> -NoEnetQpc`. That configures
+`-DSUNSHINE_NOAH_ENET_QPC=OFF` in a separate build tree (`cmake-build-release-noqpc`), and the build id gets the
+suffix `-noqpc` (for example `dc0d5a00a5-noqpc`), so both clocks of one commit can exist side by side as bench
+arms. Every other build passes `-DSUNSHINE_NOAH_ENET_QPC=ON` explicitly, so a build tree never keeps a stale `OFF`
+in its cache. Refs without the option (the upstream tag) ignore it with a CMake "unused variable" warning.
 
 ### Adding a ref
 
