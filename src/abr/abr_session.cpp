@@ -166,7 +166,7 @@ namespace abr {
     input.bytes_sent = bytes_sent_.exchange(0, std::memory_order_relaxed);
     feedback_.drain_into(input);
     input.rtt_valid = rtt_valid;
-    input.rtt_sample_ms = rtt_valid ? rtt_estimator_.update(srtt_ms) : 0;
+    input.rtt_sample_ms = rtt_valid ? rtt_estimator_.update(srtt_ms, rttvar_ms) : 0;
     input.srtt_ms = srtt_ms;
     input.rttvar_ms = rttvar_ms;
 

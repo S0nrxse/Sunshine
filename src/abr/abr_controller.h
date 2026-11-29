@@ -280,6 +280,9 @@ namespace abr {
     /**
      * @brief Update RTT windows and compute RTT signals.
      *
+     * A sample below half of the current base RTT is implausible and is replaced by the
+     * smoothed RTT before it enters either window.
+     *
      * @param input Tick input.
      * @param signals Signals to fill.
      */

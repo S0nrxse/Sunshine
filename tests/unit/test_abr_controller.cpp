@@ -253,6 +253,89 @@ TEST(AbrControllerTests, CapacityDropRecoversTo90PercentWithin5s) {
   EXPECT_TRUE(budget_and_bounds_held(sim));
 }
 
+TEST(AbrControllerTests, QueueDrainWithBunchedAcksKeepsBaseRttAndRecovers) {
+  // S4 smoke run: 30 ms path, drop to 2 Mbps (below the floor plus FEC) at t=30 s for 20 s,
+  // 150 ms queue. When capacity returns the full queue drains at once and the delayed ping
+  // acknowledgements reach the host in the same tick. Before the fix, that tick was read as a
+  // 1 ms sample, the 30 s base RTT became 1 ms, the empty link looked congested, and the bitrate
+  // stayed at the floor until the end of the run.
+  link_t link;
+  link.capacity_kbps = [](std::int64_t t) {
+    return (t >= 30'000 && t < 50'000) ? 2'000.0 : 60'000.0;
+  };
+  link.random_loss = [](std::int64_t, std::mt19937 &) {
+    return 0.001;
+  };
+  link.extra_delay_ms = [](std::int64_t, std::mt19937 &rng) {
+    return std::abs(std::normal_distribution<double> {0.0, 2.0}(rng));
+  };
+  simulator_t sim {owner_params(), link, 3};
+  sim.enet_rtt = true;
+  sim.run(70'000);
+
+  // The scenario really does land several acknowledgements in one tick when the queue drains
+  const auto bunched = sim.first_time(50'000, [](const auto &s) {
+    return s.acks >= 2;
+  });
+  ASSERT_GE(bunched, 0);
+  EXPECT_LE(bunched - 50'000, 500);
+
+  for (const auto &step : sim.history) {
+    if (step.t >= 1'000) {
+      ASSERT_GE(step.decision.signals.base_rtt_ms, 25u) << "t=" << step.t;
+    }
+  }
+
+  const auto decrease = sim.first_time(30'000, [](const auto &s) {
+    return s.decision.action == abr::action_e::decrease;
+  });
+  ASSERT_GE(decrease, 0);
+  EXPECT_LE(decrease - 30'000, 1'000);
+  EXPECT_LE(sim.history[49'000 / simulator_t::tick_ms].decision.bitrate_kbps, 3'000);
+
+  // The empty link reads as empty again one tick after the drain
+  const auto drained = sim.first_time(50'000, [](const auto &s) {
+    return s.decision.signals.queue_delay_ms < 15.0;
+  });
+  ASSERT_GE(drained, 0);
+  EXPECT_LE(drained - 50'000, 300);
+
+  // The wire budget ramps back to the ceiling. The encoder bitrate then waits for the FEC
+  // release (the loss reported during the drop raised FEC to 40%, which holds for 10 s).
+  const auto recovered = sim.first_time(50'000, [&](const auto &s) {
+    return s.decision.wire_budget_kbps >= 0.9 * sim.controller.wire_max_kbps();
+  });
+  ASSERT_GE(recovered, 0);
+  EXPECT_LE(recovered - 50'000, 5'000);
+  EXPECT_EQ(sim.history.back().decision.bitrate_kbps, ceiling_kbps);
+  EXPECT_TRUE(budget_and_bounds_held(sim));
+}
+
+TEST(AbrControllerTests, BunchedAcksOnAnUncongestedLinkDoNotCutBitrate) {
+  // A return path that stalls for 250 ms every 3 s (Wi-Fi power save, AWDL) and then releases
+  // the queued acknowledgements together. Nothing is queued at the bottleneck, so the bitrate
+  // must stay at the ceiling.
+  link_t link;
+  link.capacity_kbps = [](std::int64_t) {
+    return 60'000.0;
+  };
+  link.extra_delay_ms = [](std::int64_t sent, std::mt19937 &rng) {
+    const auto phase = sent % 3'000;
+    return phase < 250 ? static_cast<double>(250 - phase) : std::abs(std::normal_distribution<double> {0.0, 2.0}(rng));
+  };
+  simulator_t sim {owner_params(), link, 9};
+  sim.enet_rtt = true;
+  sim.run(60'000);
+
+  int bunched = 0;
+  for (const auto &step : sim.history) {
+    bunched += step.acks >= 2 ? 1 : 0;
+    ASSERT_NE(step.decision.action, abr::action_e::decrease) << "t=" << step.t;
+  }
+  EXPECT_GE(bunched, 15);
+  EXPECT_EQ(sim.history.back().decision.bitrate_kbps, ceiling_kbps);
+}
+
 TEST(AbrControllerTests, SteadyBurstLossDoesNotOscillate) {
   // P2 remote-wifi: bursty loss around 1%, jitter, 40 Mbps cap
   link_t link;

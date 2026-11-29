@@ -143,7 +143,22 @@ namespace abr {
     const auto now = input.now_ms;
 
     if (input.rtt_valid) {
-      const auto sample = input.rtt_sample_ms ? input.rtt_sample_ms : input.srtt_ms;
+      auto sample = input.rtt_sample_ms ? input.rtt_sample_ms : input.srtt_ms;
+
+      // The propagation RTT does not halve within the base window, so a raw sample below half
+      // of the current minimum is a bad reconstruction, not a faster path. Use the smoothed
+      // RTT, which never undercuts the smallest real sample, so neither minimum can latch onto
+      // it. A genuinely faster path still lowers the minimum: the smoothed RTT follows the new
+      // samples down, and once the minimum is within a factor of two they are used directly.
+      if (!rtt_buckets_.empty()) {
+        const auto base = std::min_element(rtt_buckets_.begin(), rtt_buckets_.end(), [](const auto &a, const auto &b) {
+                            return a.rtt < b.rtt;
+                          })->rtt;
+        if (static_cast<std::uint64_t>(sample) * 2 < base) {
+          sample = std::max(sample, input.srtt_ms);
+        }
+      }
+
       rtt_short_.push_back(rtt_point_t {now, sample});
 
       const auto bucket_start = now - (now % 1000);

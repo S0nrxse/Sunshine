@@ -74,7 +74,22 @@ u8  multiFecBlockCount
   RTT in upstream is therefore stale for most of a session.**
 - The fork calls `enet_peer_ping()` on every controller tick (every 100 ms; a few bytes). That gives roughly
   one acknowledgement between ticks. `abr::rtt_sample_estimator_t` recovers the raw sample from the change of
-  the smoothed value, `prev + 8*delta` (rounding-corrected), which removes ENet's ~0.8 s smoothing lag.
+  the smoothed value and the variance, which removes ENet's ~0.8 s smoothing lag:
+  - One acknowledgement with `d = |sample − srtt|` does `rttvar −= ceil(rttvar/4)`, `rttvar += ceil(d/4)`, and
+    moves `srtt` by `ceil(d/8)` (`enet_protocol_handle_acknowledge()`). When both changes fit one update, `d` is
+    known to within 4 ms, and the estimate is within 2 ms of the real sample.
+  - **Several acknowledgements in one tick** fit no single update. This happens when a queue drains and the
+    delayed acknowledgements arrive together, and in jitter or return-path stalls. Scaling their combined
+    change by 8 overshoots: downwards to an impossible RTT (the S4 smoke run read 130 → 113 ms as a 1 ms sample,
+    which became the 30 s base) or upwards to false congestion (27 → 55 ms read as 247 ms). The estimator then
+    returns the smoothed RTT instead. It always lies between the smallest and largest real samples, so it can
+    neither undercut the path minimum nor exceed the worst sample. The next single-update tick is exact again.
+    In the S4 CSV, 797 tick pairs fit one update, 71 had none and 31 had several (all at the congestion onset and
+    the drain).
+  - Rarely (about 1% of multi-acknowledgement ticks in simulation), several updates happen to look like one and
+    the estimate is off. The controller's base guard (section 2) catches the cases that would matter most.
+  - ENet's acknowledgement count is not a usable signal: duplicate acknowledgements (after a retransmission)
+    also update the RTT, and other reliable traffic shares the peer, so list sizes do not count RTT updates.
 - The RTT includes the client's ACK scheduling (its control receive thread). This adds a few ms of noise but
   does not bias the queueing-delay signal, which is relative to the minimum.
 
@@ -106,7 +121,7 @@ come in as `abr::tick_input_t`, and `abr::decision_t` comes out. It ticks every 
 | --- | --- |
 | Loss ratio `L` | `lost / sent` over a 500 ms window (lost from FEC status, sent counted by the video thread) |
 | Lossy ticks | ticks in that window whose own ratio is ≥ 3% (separates sustained loss from a burst) |
-| Queueing delay `q` | min(raw RTT, last 200 ms) − min(raw RTT, last 30 s). The short minimum rejects Wi-Fi spikes (e.g. AWDL); bufferbloat raises every sample |
+| Queueing delay `q` | min(raw RTT, last 200 ms) − min(raw RTT, last 30 s). The short minimum rejects Wi-Fi spikes (e.g. AWDL); bufferbloat raises every sample. A sample below half the current 30 s minimum is implausible (the path RTT does not halve) and is replaced by the smoothed RTT before it enters either window, so neither minimum can latch onto a bad reconstruction |
 | Delay gradient `g` | change of `q` over 300 ms, in ms per ms |
 | Capacity estimate | `C = sent_rate / (1 + g)` when `g ≥ 0.05` (a queue growing at `g` drains at `S/(1+g)`) |
 | Loss envelope | max(L) decaying with an 8 s half-life, updated only when `q < 15 ms` (FEC sizing) |
@@ -181,7 +196,13 @@ The result is never below `W × 0.5` or the floor.
 
 These come from the closed-loop simulator in `tests/unit/abr_test_simulator.h`: bottleneck queue,
 Gilbert-Elliott loss, ENet-like RTT, 100 ms ticks, 20 Mbps session (`B_max` 14 988), FEC 10-40%. They are
-**models**, not measurements.
+**models**, not measurements. The table gives the controller exact raw samples. The simulator's `enet_rtt` mode
+instead sends one host ping per tick through the bottleneck queue (FIFO with the video), applies ENet's integer
+RTT arithmetic to each acknowledgement as it arrives, and feeds the controller through `rtt_sample_estimator_t`,
+as `stream.cpp` does. Two tests use it: the S4 drain (several acknowledgements in the drain tick; base RTT stays
+≥ 25 ms on a 30 ms path, queue delay below 15 ms within 300 ms of the drain, wire budget back to ≥ 90% of `W_max`
+within 5 s, encoder back at `B_max` once the 40% FEC from the drop is released) and return-path stalls on an idle
+link (no cut).
 
 | Scenario | Result |
 | --- | --- |

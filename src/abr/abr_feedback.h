@@ -128,25 +128,40 @@ namespace abr {
   };
 
   /**
-   * @brief Recovers raw RTT samples from ENet's smoothed RTT.
+   * @brief Recovers raw RTT samples from ENet's smoothed RTT and RTT variance.
    *
-   * ENet keeps only a smoothed RTT: each acknowledgement moves it 1/8 of the way to
-   * the new sample. With one host ping per controller tick there is normally one
-   * acknowledgement between reads, so about `previous + 8 * change` recovers the sample and
-   * removes ENet's smoothing lag (about 0.8 s at 10 samples per second).
+   * ENet keeps only a smoothed RTT and its variance. Each acknowledgement with raw sample
+   * `s` does (`enet_protocol_handle_acknowledge()`, `d = |s - srtt|`):
+   *
+   * - `rttvar -= ceil(rttvar / 4)`, then `rttvar += ceil(d / 4)`
+   * - `srtt` moves `ceil(d / 8)` towards `s`
+   *
+   * With one host ping per controller tick there is normally one acknowledgement between
+   * reads. Then the change of both values pins `d` to a range at most 4 ms wide, and the
+   * sample is recovered without ENet's smoothing lag (about 0.8 s at 10 samples per second).
+   *
+   * Several acknowledgements can land between two reads, for example when a queue drains
+   * and the delayed acknowledgements arrive together. Reading their combined change as one
+   * update scales it by 8 and overshoots, downwards to an impossible RTT or upwards to false
+   * congestion. Such a tick is recognized because no single update explains both the RTT
+   * and the variance change. The estimator then returns the smoothed RTT, which always lies
+   * between the smallest and the largest raw sample ENet has seen, so it can never undercut
+   * the path's minimum RTT. The next single-update tick gives an exact sample again.
    */
   class rtt_sample_estimator_t {
   public:
     /**
-     * @brief Feed the current smoothed RTT and get the estimated latest sample.
+     * @brief Feed ENet's current smoothed RTT and variance and get the latest raw sample.
      *
-     * @param srtt_ms ENet smoothed RTT.
-     * @return Estimated raw RTT sample, at least 1 ms.
+     * @param srtt_ms ENet `roundTripTime`.
+     * @param rttvar_ms ENet `roundTripTimeVariance`, read together with `srtt_ms`.
+     * @return Recovered raw RTT sample when exactly one acknowledgement explains the change,
+     *         otherwise the smoothed RTT (also when nothing changed). At least 1 ms.
      */
-    std::uint32_t update(std::uint32_t srtt_ms);
+    std::uint32_t update(std::uint32_t srtt_ms, std::uint32_t rttvar_ms);
 
   private:
-    std::optional<std::uint32_t> previous_;  ///< Smoothed RTT at the previous call.
+    std::optional<std::pair<std::uint32_t, std::uint32_t>> previous_;  ///< Smoothed RTT and variance at the previous call.
   };
 
   /**
