@@ -3,7 +3,7 @@
 Owner: ABR agent. Branch `noah/abr`. Read with [GOALS.md](GOALS.md) and [COORDINATION.md](COORDINATION.md).
 
 Status (2026-11-28):
-- Implemented and unit-tested on Linux (50 ABR tests, plus the full upstream suite).
+- Implemented and unit-tested on Linux (55 ABR tests, plus the full upstream suite).
 - Simulated against models of the GOALS profiles (numbers below).
 - Not yet measured on a real stream. BENCH and the lead do that.
 
@@ -150,7 +150,7 @@ come in as `abr::tick_input_t`, and `abr::decision_t` comes out. It ticks every 
 | Queueing delay `q` | min(raw RTT, last 200 ms) − min(raw RTT, last 30 s). The short minimum rejects Wi-Fi spikes (e.g. AWDL); bufferbloat raises every sample. A sample below half the current 30 s minimum is implausible (the path RTT does not halve) and is replaced by the smoothed RTT before it enters either window, so neither minimum can latch onto a bad reconstruction |
 | Delay gradient `g` | change of `q` over 300 ms, in ms per ms |
 | Capacity estimate | `C = sent_rate / (1 + g)` when `g ≥ 0.05` (a queue growing at `g` drains at `S/(1+g)`) |
-| Loss envelope | max(L) decaying with an 8 s half-life, updated only when `q < 15 ms` (FEC sizing) |
+| Loss envelope | max(random L) decaying with an 8 s half-life (FEC sizing). Random L is `L` without the ticks whose loss is attributed to congestion (see Adaptive FEC) |
 
 ### AIMD with hysteresis
 
@@ -200,10 +200,35 @@ The result is never below `W × 0.5` or the floor.
 - Target: `F = 100·m/(1−m)` with `m = min(2.5 × envelope, 0.8)`, rounded up to 5 and clamped to
   [`abr_fec_min`, `abr_fec_max`]. The 2.5 margin accounts for loss arriving in bursts, so the frames that are hit
   lose more than the average.
-- Fast attack (every 200 ms). Slow release: no decrease for 10 s after an increase, then at most every 5 s,
-  straight to the target.
-- Loss that comes with queueing is excluded. That is congestion, and extra FEC would only take bitrate from
-  video.
+- Fast attack (every 200 ms).
+- **Loss attribution.** Each tick's reported loss is either congestion loss or random loss, and only random loss
+  feeds the envelope. Congestion loss is the bitrate controller's job; extra FEC would only take bitrate from
+  video. A tick's loss is congestion loss when:
+  - the filtered queue delay `q` is at the queueing level (`delay_threshold / 2` = 15 ms);
+  - the tick's raw RTT sample shows that much queue. At the onset, the 200 ms minimum lags the queue by up to two
+    ticks while the overflow loss is already reported (S4: 11 packets lost on the tick before `q` crossed, raw
+    sample 77 ms on a 26 ms base). A raw delay spike alone (P3) excludes only its own tick and starts no hangover;
+  - it arrives within a **hangover** of `srtt + 100 ms + one tick` after the last queueing tick. A loss is noticed
+    when the following packets arrive, batched for up to 100 ms by the client (moonlight-common-c flushes FEC
+    status with its 100 ms periodic ping), sent back over the path, and consumed on the next tick. `srtt` is
+    still inflated right after a drain, which lengthens the hangover when it matters.
+  - Before this, the envelope took the 500 ms loss ratio on the first tick without queueing. That window still
+    held the congestion loss, so every queue drain raised FEC to 40% (S4: 50.4 s) and held video at 86% of `B_max`
+    for 17 s.
+- **Release after a loss episode** (FEC raised by loss, not the session's starting FEC). A tick is dirty when its
+  random loss alone would need more than `abr_fec_min`.
+  - FEC steps down once there has been no dirty tick for `max(3 s, 2 × the longest clean gap in the episode)`.
+    3 s is twice the mean clean gap of the measured Wi-Fi profiles (P2 1.4 s, P3 1.9 s, `noah/bench/profiles`),
+    so a sustained process normally sends its next burst first. Gaps are roughly exponential, so a gap longer
+    than twice the longest one seen so far is unlikely to belong to the same process. After one long gap the hold
+    lengthens, which allows at most one partial release per episode.
+  - It steps one quantum (5%) per loss window plus hangover (~730 ms at 30 ms RTT): each level is seen for a full
+    window of reports before the next, so returning loss stops the release where it is needed instead of
+    overshooting and re-raising. The envelope is capped at what the new level covers.
+  - A single burst: FEC back at the minimum 5.1 s after it (before: 10.1 s).
+- **Slow release otherwise** (starting FEC, or loss that continues at a lower level): no decrease for 10 s after
+  an increase, then at most every 5 s, to the target. During a loss episode never below what the peak random loss
+  of the last 10 s needs, so FEC does not dip between the bursts of sustained loss and re-raise.
 - The session starts at `fec_percentage` and keeps it for 10 s.
 - With an encoder that cannot change bitrate, `B` stays at `B_max`. FEC is then capped where
   `B × (1 + F) ≤ W_max`, so it stays ≤ `fec_percentage`.
@@ -225,10 +250,28 @@ Gilbert-Elliott loss, ENet-like RTT, 100 ms ticks, 20 Mbps session (`B_max` 14 9
 **models**, not measurements. The table gives the controller exact raw samples. The simulator's `enet_rtt` mode
 instead sends one host ping per tick through the bottleneck queue (FIFO with the video), applies ENet's integer
 RTT arithmetic to each acknowledgement as it arrives, and feeds the controller through `rtt_sample_estimator_t`,
-as `stream.cpp` does. Two tests use it: the S4 drain (several acknowledgements in the drain tick; base RTT stays
-≥ 25 ms on a 30 ms path, queue delay below 15 ms within 300 ms of the drain, wire budget back to ≥ 90% of `W_max`
-within 5 s, encoder back at `B_max` once the 40% FEC from the drop is released) and return-path stalls on an idle
-link (no cut).
+as `stream.cpp` does. Its loss reports arrive as the client's do: after the queueing delay, the path RTT and up to
+one 100 ms report batch. Two tests use it: the S4 drain (several acknowledgements in the drain tick; base RTT stays
+≥ 25 ms on a 30 ms path, queue delay below 15 ms within 300 ms of the drain, FEC stays at the minimum, wire budget
+and encoder bitrate back to ≥ 90% within 5 s) and return-path stalls on an idle link (no cut).
+
+`DISABLED_AbrSimulationReport.*` (`tests/unit/test_abr_simulation_report.cpp`) recomputes the numbers below. Run it
+with `--gtest_also_run_disabled_tests`; it writes `abr-simulation-report.txt`. Before and after the loss
+attribution and release (`noah/fectune`, same simulator and seeds):
+
+| Scenario | Before | After |
+| --- | --- | --- |
+| P2-like, 10-90 s | 0.19 changes/s, min 8 897 kbps (59%), FEC mean 22.0%, 12 FEC changes | 0.16 changes/s, min 8 897 kbps (59%), FEC mean 22.3%, 13 FEC changes |
+| P3-like, 10-90 s | 0.38 changes/s, min 10 405 kbps (69%), FEC mean 35.7%, ends 40%, 8 FEC changes | 0.34 changes/s, min 10 405 kbps (69%), FEC mean 35.3%, ends 40%, 8 FEC changes |
+| Fixed 12 Mbps bottleneck, 30-120 s | 0.63 changes/s, min 8 166 kbps | 0.62 changes/s, min 8 166 kbps |
+| P4, 65 runs (5 seeds, drops of 2-26 s) | first cut 300 ms; queue p95 median 75 ms, max 150 ms; video ≥ 90%: median 2.3 s, max 4.7 s; no FEC raise | identical |
+| S4 with ENet acknowledgements and report lag, 5 seeds | video ≥ 90% after 10.1 s, wire after 4.1 s; FEC peaks at 35-40% | video and wire ≥ 90% after 4.1 s; FEC stays at 10% |
+| 12% random loss from 10 s | FEC up after 300 ms, 40% at 25 s | same |
+| 3% random loss from 10 s | FEC up after 2.1 s (3% needs only 10% FEC, so it rises on a fluctuation), 15% at 25 s | same |
+| One 200 ms burst of 20% loss | FEC 25% after 300 ms, back at 10% 10.1 s after the burst | same raise, back at 10% after 5.1 s |
+
+The P4 queue p95 differs from the earlier table (median 40 ms) because the drop lengths here start at 2 s, where
+the first overflow dominates the p95.
 
 | Scenario | Result |
 | --- | --- |
@@ -315,7 +358,7 @@ Logs (info level):
 
 ## 4. Verification
 
-- `test_sunshine --gtest_filter='Abr*'` runs 50 tests: controller scenarios, feedback parsing, link, session and
+- `test_sunshine --gtest_filter='Abr*'` runs 55 tests: controller scenarios, feedback parsing, link, session and
   metrics, and config parsing.
 - The full Linux suite and `ConfigConsistencyTest` were run on NOAH in an Ubuntu 24.04 / GCC 14 container.
 - The Windows build of `noah/abr` goes through `noah/build/build-windows.ps1`.

@@ -11,6 +11,7 @@
 #include <deque>
 #include <functional>
 #include <random>
+#include <utility>
 #include <vector>
 
 // local includes
@@ -142,6 +143,24 @@ namespace abr_test {
         input.srtt_ms = enet_srtt_;
         input.rttvar_ms = enet_rttvar_;
         input.rtt_sample_ms = input.rtt_valid ? estimator_.update(enet_srtt_, enet_rttvar_) : 0;
+
+        // The client notices a loss when the following packets arrive (after the queue they
+        // wait in and the path), then batches its FEC status reports for up to 100 ms
+        if (lost) {
+          const double batch = std::uniform_real_distribution<double> {0.0, 100.0}(rng_);
+          reports_.emplace_back(static_cast<double>(now_) + queue_delay + link_.base_rtt_ms + batch, lost);
+        }
+        std::uint32_t due = 0;
+        for (auto it = reports_.begin(); it != reports_.end();) {
+          if (it->first <= static_cast<double>(now_)) {
+            due += it->second;
+            it = reports_.erase(it);
+          } else {
+            ++it;
+          }
+        }
+        input.packets_lost = due;
+        input.blocks_reported = due ? 1 : 0;
       }
       pending_lost_ = lost;
 
@@ -188,6 +207,8 @@ namespace abr_test {
      * (FIFO), and their acknowledgements update ENet's integer smoothed RTT and variance when they
      * arrive. A draining queue releases several acknowledgements within one tick, as on a real
      * link. The controller gets `abr::rtt_sample_estimator_t`'s output, like `stream_state_t`.
+     * Loss reports are delayed as the client's are: queueing delay plus path RTT plus up to
+     * one 100 ms report batch.
      */
     bool enet_rtt = false;
 
@@ -272,6 +293,7 @@ namespace abr_test {
     double srtt_ = -1.0;  ///< Smoothed RTT.
     double rttvar_ = 0.0;  ///< RTT variance.
     std::uint32_t pending_lost_ = 0;  ///< Losses waiting to be reported.
+    std::vector<std::pair<double, std::uint32_t>> reports_;  ///< Loss reports in flight and when they arrive (`enet_rtt` mode).
     double served_bits_ = 0.0;  ///< Cumulative bits served by the bottleneck (`enet_rtt` mode).
     std::deque<queued_ping_t> pings_;  ///< Host pings in the bottleneck queue (`enet_rtt` mode).
     std::vector<ack_t> acks_;  ///< Acknowledgements in flight (`enet_rtt` mode).
