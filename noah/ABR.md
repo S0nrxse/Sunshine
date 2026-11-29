@@ -2,8 +2,10 @@
 
 Owner: ABR agent. Branch `noah/abr`. Read with [GOALS.md](GOALS.md) and [COORDINATION.md](COORDINATION.md).
 
-Status (2026-11-28):
-- Implemented and unit-tested on Linux (55 ABR tests, plus the full upstream suite).
+Status (2026-11-29):
+- Implemented and unit-tested on Linux and Windows (79 ABR tests, plus the full upstream suite on Linux).
+- Tuning round 2 (`noah/tune2`): fixed FEC by default, spike-proof `delay` cuts, a deeper first heavy cut,
+  steady spacing; see section 2, "Tuning round 2".
 - Simulated against models of the GOALS profiles (numbers below).
 - Not yet measured on a real stream. BENCH and the lead do that.
 
@@ -161,8 +163,16 @@ come in as `abr::tick_input_t`, and `abr::decision_t` comes out. It ticks every 
 The controller ignores everything during a 2 s warm-up.
 
 **Congestion (decrease).** Any of the following conditions:
-- `q ≥ 30 ms` held for 200 ms (`delay`), or `q ≥ 100 ms` immediately (`delay_heavy`). This is the
-  delay-gradient path. It fires before the queue overflows.
+- `q ≥ 100 ms` (`delay_heavy`): immediately.
+- `q ≥ 30 ms` (`delay`) only with evidence that the queue is ours (tuning round 2, A/B proposal 9.1):
+  - sending above a **bottleneck rate** that a queue-driven cut found in the last 20 s: the RTT minimum over
+    300 ms is at 30 ms;
+  - otherwise a **standing, growing** queue: every RTT sample over the last 500 ms is at 30 ms, and `q` is not
+    shrinking (`g > 0`).
+  - P3's Wi-Fi spikes (+50-110 ms in 20% of 100 ms windows, each also delaying the next window) pass the
+    200 ms minimum. They pass a 500 ms window with probability about 0.2⁴ per tick (once per 80 s run), against
+    0.2 for 200 ms and 0.04 for 300 ms. A probe a few percent over capacity grows the queue slowly, which is
+    why any growth counts.
 - `L ≥ 3%` with ≥3 lossy ticks and `q ≥ 15 ms` (`loss_with_delay`): congestion loss.
 - `L ≥ 10%` with ≥4 lossy ticks and no queueing, **only once FEC is already at `abr_fec_max`** (`loss_only`).
   This most likely is Wi-Fi loss rather than congestion. The cut is a gentle ×0.9, and after two loss-only cuts
@@ -174,11 +184,20 @@ The controller ignores everything during a 2 s warm-up.
 - `W × (1 − 1.5L)`, bounded to [0.5, 0.85].
 - `0.9 × sent × (1 − L)` when loss comes with queueing (below the delivered rate).
 - `0.75 × C` when a capacity estimate exists (drains the queue in one step).
+- `0.6 × sent × (1 − L)` on the **first `delay_heavy` cut of an episode** (no decrease in the last 2 s), so the
+  first cut lands below capacity in one step instead of `W × 0.7` and a second cut 0.5 s later (proposal 9.2).
+
+Rates the controller measures (`sent`, the delivered rate, `C`) are converted to budget units first: they are
+multiplied by the ratio budget / measured send rate over the loss window, capped at 1. The wire carries more than
+the budget: headers and audio (+6% measured), and about +20% while lost frames are recovered (RFI frames are
+larger). Without this, a cut "below capacity" was still above it on the wire, and the queue stayed full until a
+second cut (A/B P4 runs, `ab-20261129.md` section 5).
 
 The result is never below `W × 0.5` or the floor.
 
 **Hold.**
-- Decreases are at least max(500 ms, srtt + 200 ms) apart.
+- Decreases are at least max(500 ms, srtt + 200 ms) apart. A `loss_only` cut, which is a hedge and not a
+  congestion response, also waits 2 s after any change.
 - For 2 s after a decrease, another decrease needs a signal that is *not improving* (the queue and loss have
   not fallen below 80% of their values at the last cut). This stops repeated cuts on stale feedback while the
   queue drains.
@@ -189,12 +208,19 @@ The result is never below `W × 0.5` or the floor.
 - The step accelerates: 7.5% of `W_max`, then ×1.5 per consecutive step, up to 15%.
 - Below `0.95 ×` the last congestion rate (the capacity estimate if there was one) the ramp is fast and
   reaches the zone in one step.
-- Inside the zone the controller **probes** at 2% of `W_max` per second. The probe spacing doubles (up to
-  2.5 s, with a proportionally larger step) when congestion keeps recurring at the same rate (±15%), which is
-  a stable bottleneck.
+- Inside the zone the controller **probes** at 2% of `W_max` per second of spacing. Probes come at most every
+  2 s after any change (**steady spacing**, proposal 9.3), with the step scaled to the spacing so the average
+  probing rate stays. The spacing grows to 2.5 s when congestion keeps recurring at the same rate (±15%), a stable
+  bottleneck.
 - Above the old congestion rate, if the queue stays below 8 ms for 700 ms, the rate is forgotten and the fast
   ramp resumes. This is how it gets back to the ceiling within about 5 s after capacity returns (GOALS P4).
+  Near a bottleneck a queue-driven cut found in the last 20 s, the restarted ramp begins two steps smaller
+  (3.3%, then 5%, 7.5% …): when the forgotten rate was an underestimate, a full 7.5% step overshot the
+  bottleneck far enough to build a large queue before the next cut (the mid-drop spikes in the P4 runs).
 - The congestion rate is also forgotten after 20 s.
+- A `loss_only` cut does not set the congestion rate (no queue, so no capacity information). Once the loss is
+  gone and 2 s have passed, the budget returns to its value before the cut in one step. On P2 this was the
+  source of the A/B's "2-4 changes in 2 s" (cut, return to the zone, probe, forget, increase).
 
 **Applying.** Encoder bitrate increases smaller than 1% of `B_max` are not applied. Decreases always are.
 
@@ -321,6 +347,109 @@ After the review fixes (`noah/review-fixes`: bitrate-side loss attribution, FEC 
 | Fixed 12 Mbps bottleneck | 0.63 changes/s (the AIMD probe cycle). Queue ≤ 57 ms, no loss |
 | 12% random loss, sustained | FEC to 40% within 300 ms. Two ×0.9 cuts, then stops (loss did not respond). Bitrate 69% |
 
+### Tuning round 2 (`noah/tune2`)
+
+**Calibrated model.** The ideal simulator gave P4 an excess-RTT p95 (bench method) of 29 ms, against 65-109 ms
+measured, and recovery of 2 s against 4-7 s. It missed how the real encoder follows a cut. `simulator_t::encoder`
+with `realistic_encoder()` adds what the A/B's P4 CSVs show:
+- 6% wire overhead;
+- the new bitrate one tick later;
+- +20% output for 500 ms after a tick with more loss than FEC covers (the RFI storm while the queue
+  overflows: 6-7 RFI requests per tick, 156-182 packets per tick against a 15.3 Mbps target).
+
+With Sunshine's RTT path (`enet_rtt`) as well, the `noah/main` controller reproduces the measurements: p95 89 ms
+[44-91] against 65 / 99 / 109 measured, and encoder back to 90% after 4.7 s against 2.1-5.5 s. The calibrated
+model cuts later (+0.5 s against +0.08-0.17 s) and deeper. P4 targets are judged with it, and P4 is also reported
+with the ideal model.
+
+**Bench method.** The bench's P4 "excess RTT p95" is the client's ENet smoothed RTT, sampled once per second
+over seconds 31-50, minus 30 ms, with a linear-interpolation percentile. With 20 samples that is nearly the
+second-highest second. The simulator reproduces it (`step_t::client_rtt_ms`), and also gives a per-packet p95
+(`path_rtt_ms`).
+
+`DISABLED_AbrSimulationReport.*`, 20 seeds, median (worst seed). **FEC fixed at 20% (the default)**:
+
+| Scenario | `noah/main` | `noah/tune2` |
+| --- | --- | --- |
+| P2-like: changes/s, max in 2 s, mean bitrate | 0.15 (0.28), 2 (3), 99% | 0.07 (0.16), **1 (1)**, 99% |
+| P3-like: decreases, mean bitrate (worst), max changes in 2 s | 10, 84% (54%), 3 (4) | **8, 86% (64%)**, 4 (5) |
+| P1-like | 0 changes | 0 changes |
+| Stable 12 Mbps: changes/s, mean | 0.63, 64% | 0.63, 63% |
+| P5-like: changes/s, mean | 0.74, 67% | 0.75, 66% |
+| P4 calibrated: excess RTT p95, bench method | 101.7 (104.6) ms | **38.1 (45.7) ms** |
+| P4 calibrated: per-packet excess RTT p95 | 150.8 (151.4) ms | 96.3 (113.3) ms |
+| P4 calibrated: recovery (encoder ≥ 13.85 Mbps for 3 s) | 4.5 (4.6) s | 3.6 (4.5) s |
+| P4 ideal: excess RTT p95, bench method / per packet | 29.1 (46.6) / 61.6 (76.0) ms | 34.7 (39.1) / 46.6 (55.2) ms |
+| P4 ideal: recovery | 2.0 (3.6) s | 3.0 (4.6) s |
+| P4 sweep (ideal, 5 seeds × drops of 2-26 s): recovery to 90% of `B_max` | 2.9 (4.7) s | 3.7 (5.7) s |
+| S4 with ENet acknowledgements | 3.6 s | 4.6 s |
+| 12% random loss | 2 cuts, 81% | 2 cuts, 81% |
+
+- **Item 2 cost (sustained window):** +6 ms on the ideal P4 p95 (29 → 35 ms).
+- **Item 4 cost (steady spacing and the gentler restart):** +1 s of ideal P4 recovery (2.0 → 3.0 s, worst 4.6 s).
+  In the sweep over drop lengths, the worst case is 5.7 s, over the 5 s limit: that happens when capacity returns
+  just after a probe cycle's cut. The GOALS P4 (20 s drop) stays within 5 s for every seed in both models.
+- **Item 3:** the calibrated P4 p95 falls from 102 to 38 ms. The highest second (the onset, ~115 ms) cannot be
+  avoided, because the queue fills 0.2 s before the host's RTT shows it. The p95 now comes from the second-highest.
+- **Adaptive 10-40%** (no longer recommended):
+  - P4 calibrated p95: 89.3 → 43.7 ms.
+  - P4 ideal recovery: 3.5 → 4.9 s (worst 5.7 s).
+  - P2: max 4 → 3 changes in 2 s.
+  - P3: 74% → 74%.
+- **Parameter sensitivity:** 500 ms sustained, 300 ms bottleneck window, restart −2. Neighbouring settings
+  trade P3 against the P4 p95. A 200 ms bottleneck window gives P4 p95 40 ms but P3 76%; restart −1 or 0 gives
+  a better sweep recovery but a P4 p95 up to 97 ms for 10-40% FEC.
+
+### Frame recovery after loss (A/B proposal 9.5)
+
+**What the client does** (moonlight-common-c `f900dd47`):
+- **A frame lost in the network** (packets missing):
+  - The depacketizer drops it. With RFI available (the decoder reports `CAPABILITY_REFERENCE_FRAME_INVALIDATION_*`
+    and an IDR has been decoded), it sends an RFI request for the range (`connectionDetectedFrameLoss`), possibly
+    speculatively before the frame completes.
+  - It drops frames until the host's first post-invalidation frame (frame header type 5) or an IDR arrives.
+  - Without RFI, or after 120 consecutive drops, it requests an IDR.
+- **A frame the decoder rejects** (`DR_NEED_IDR`): `requestDecoderRefresh()` flushes the decode queue, drops
+  everything until an IDR arrives, and requests one.
+
+**Real Moonlight or bench artifact:** real. moonlight-qt v6.2.0 on macOS decodes through FFmpeg with the
+VideoToolbox hwaccel, in the same `FFmpegVideoDecoder`. It sets `AV_EF_EXPLODE`, `OUTPUT_CORRUPT` and `SHOW_ALL`
+for hardware and software alike, and the VT Metal renderer reports RFI for HEVC and AV1, as the bench client does.
+The `DR_NEED_IDR`-on-`avcodec_send_packet()`-failure detail comes from a summary of the unread part of `ffmpeg.cpp`,
+and is likely but not verified line by line. Whether VideoToolbox rejects the same P frames as software HEVC
+(the P1 40 Mbps decode failures) is not known without the Mac.
+
+**What the host does** (Sunshine `nvenc_base::invalidate_ref_frames()`):
+- It widens the range to the **last encoded** frame. If the range spans `ref_frames_in_dpb` frames or more, it
+  falls back to an IDR.
+- `ref_frames_in_dpb` is the client's `maxNumReferenceFrames`. RFI-capable Moonlight clients send `0`, which
+  moonlight-common-c documents as "up to the codec maximum". Sunshine then takes its default of **5** for H.264
+  and HEVC (8 for AV1). By the time an RFI arrives (loss detection, RTT), about 4 frames have been encoded past
+  the loss, so most RFIs become IDRs.
+
+**Evidence** (every P2 and P3 run of the A/B's main session, both arms). The recovery type follows the burst
+length exactly:
+
+| | Loss runs of 1-4 frames | Loss runs of 5 or more |
+| --- | --- | --- |
+| P2 | 123, all recovered by a P frame (RFI): 4 frames lost, stall 84 ms median (p90 92) | 123, all by an IDR: 7 frames lost, stall 142 ms median (p90 203) |
+| P3 | 25, all RFI: 4 frames, 85 ms (p90 126) | 231, all IDR: 10 frames, 177 ms (p90 371) |
+
+**Host-side lever:** a larger DPB, so that RFI covers longer bursts.
+- The client already allows it. Each frame still references only one other (`numRefL0 = 1`), so the encoder is
+  not slower.
+- **Expected effect:** P2's IDR recoveries become RFI ones, about 85 instead of 142 ms of stall each, so roughly
+  −40% of P2's stall time (the GOALS target is −30%). P3 gains less, because its bursts lose frames anyway.
+- **Cost:** decoder DPB memory (16 frames at 1080p 4:2:0 is about 50 MB), and the HEVC level can rise. At
+  1080p, a DPB of 16 needs level 5.x, which the Mac's VideoToolbox supports, but this is not verified.
+- **Implemented, opt-in only:** `noah_rfi_dpb_frames` (0-16, default 0 = upstream's 5) sets the H.264/HEVC DPB
+  when the client leaves the count to the host. It needs an A/B: P2 and P3 with 16 against 0, plus a check on
+  the Mac client.
+- **Not pursued:**
+  - Answering an RFI faster (re-encoding at once instead of on the next frame) saves at most one frame interval
+    (8 ms on average).
+  - Intra-refresh replaces IDR frames with rolling intra, but does not shorten the client's wait after a loss.
+
 ## 3. Implementation map
 
 New files:
@@ -375,14 +504,18 @@ Threads:
 ```
 abr_enabled = enabled
 abr_min_kbps = 3000          # floor, default 2000
-abr_fec_min = 10             # -1 (default) = fec_percentage
-abr_fec_max = 40             # -1 (default) = fec_percentage
+# abr_fec_min / abr_fec_max: leave unset (-1 = fec_percentage): FEC fixed at 20%
 abr_metrics_path = abr-metrics   # dir, or name.csv -> name_<session>_<ms>.csv; one file per session; relative = config dir
-noah_pacing_mbps = 0         # e.g. 100-200 to try pacing
+noah_pacing_mbps = 0         # pacing showed no measurable effect (A/B section 6)
+noah_rfi_dpb_frames = 0      # NVENC: 16 lets RFI cover longer loss bursts; to be A/B tested (section 5)
 ```
 
-These are the suggested starting values for the owner's 20 Mbps setup. `fec_percentage` stays at 20 and defines
-the wire ceiling.
+These are the recommended values for the owner's 20 Mbps setup. **FEC is fixed by default**: with
+`abr_enabled` alone, `abr_fec_min` and `abr_fec_max` are `-1`, so both are `fec_percentage` (20%), and the wire
+ceiling stays upstream's. The A/B's tuning round (`noah/bench/results/ab-20261129.md`, section 8) measured fixed
+20% against adaptive 10-40%: fixed was better on every axis but P4 stalls (still −95%). P2 video went back to base,
+P2 changes fell from 19 to 5 per run, P3 changes fell by 40%, and P4 recovery met 5 s in every run. Adaptive FEC
+stays available by setting `abr_fec_min < abr_fec_max`.
 
 ### Metrics CSV columns
 
@@ -408,7 +541,7 @@ Logs (info level):
 
 ## 4. Verification
 
-- `test_sunshine --gtest_filter='Abr*'` runs 55 tests: controller scenarios, feedback parsing, link, session and
+- `test_sunshine --gtest_filter='Abr*'` runs 79 tests: controller scenarios, feedback parsing, link, session and
   metrics, and config parsing.
 - The full Linux suite and `ConfigConsistencyTest` were run on NOAH in an Ubuntu 24.04 / GCC 14 container.
 - The Windows build of `noah/abr` goes through `noah/build/build-windows.ps1`.
