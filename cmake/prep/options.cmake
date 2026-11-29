@@ -18,6 +18,10 @@ option(SUNSHINE_CONFIGURE_ONLY "Configure special files only, then exit." OFF)
 
 option(SUNSHINE_ENABLE_TRAY "Enable system tray icon." ON)
 
+# Sunshine-NOAH: fork-wide (not tied to abr_enabled), see noah/patches/README.md
+option(SUNSHINE_NOAH_ENET_QPC
+        "Windows: build ENet's clock from QueryPerformanceCounter (1 ms) instead of GetTickCount (~15.6 ms)." ON)
+
 if(WIN32)
     option(SUNSHINE_USE_STATIC_QT
             "Require static Qt libraries and their static third-party dependencies." ON)

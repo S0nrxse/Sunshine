@@ -6,7 +6,7 @@ a patch no longer applies, for example after a submodule bump; refresh the patch
 
 | Patch | File | Platforms | Why |
 | --- | --- | --- | --- |
-| `enet-win32-qpc-clock.patch` | `third-party/moonlight-common-c/enet/win32.c` (ENet `aca87840`, moonlight-common-c `62e06638`) | Windows only (`cmake/dependencies/common.cmake`) | `enet_time_get()` used `GetTickCount()`, which advances in ~15.6 ms system ticks whatever timer resolution the process requests. Every host RTT sample was therefore a multiple of ~15.6 ms, which broke the ABR queue-delay signal ([../ABR.md](../ABR.md), section 1). The patch uses `QueryPerformanceCounter()`: monotonic, sub-microsecond, still a wrapping 32-bit millisecond count. |
+| `enet-win32-qpc-clock.patch` | `third-party/moonlight-common-c/enet/win32.c` (ENet `aca87840`, moonlight-common-c `62e06638`) | Windows, with CMake option `SUNSHINE_NOAH_ENET_QPC` (default `ON`; `cmake/dependencies/common.cmake`) | `enet_time_get()` used `GetTickCount()`, which advances in ~15.6 ms system ticks whatever timer resolution the process requests. Every host RTT sample was therefore a multiple of ~15.6 ms, which broke the ABR queue-delay signal ([../ABR.md](../ABR.md), section 1). The patch uses `QueryPerformanceCounter()`: monotonic, sub-microsecond, still a wrapping 32-bit millisecond count. |
 
 Why `QueryPerformanceCounter()` and not `timeGetTime()`: Sunshine does not hold `timeBeginPeriod(1)`. While
 streaming it calls `NtSetTimerResolution()` (`streaming_will_start()` in `src/platform/windows/misc.cpp`) and uses

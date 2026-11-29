@@ -127,6 +127,13 @@ Build options (after the ref): `-BuildType RelWithDebInfo|Debug`, `-Tests` (also
 builds `test_sunshine.exe` in the build tree), `-Clean` (new build tree),
 `-NoCcache` (cold timing), `-ForceWeb`, `-Jobs N`.
 
+Fork-wide build difference: every fork build (from `noah/main` on) compiles ENet's Windows clock from
+`QueryPerformanceCounter()` instead of `GetTickCount()` (CMake option `SUNSHINE_NOAH_ENET_QPC`, default `ON`;
+`noah/patches/README.md`). It applies whether or not `abr_enabled` is set, so a fork build with ABR disabled is
+not byte-for-byte upstream in its ENet timing. The baseline build of the upstream tag has no `noah/` directory and
+is unaffected. To build without it, configure with `-DSUNSHINE_NOAH_ENET_QPC=OFF`; `build-windows.ps1` does not pass
+the option today.
+
 ### Adding a ref
 
 Push the branch to `origin` (github.com/S0nrxse/Sunshine), then run
