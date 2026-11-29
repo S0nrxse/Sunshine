@@ -205,9 +205,7 @@ TEST(DISABLED_AbrSimulationReport, SteadyProfilesOverSeeds) {
       rates.push_back(s.changes_per_s);
       fecs.push_back(s.mean_fec);
     }
-    say("%s x20 seeds: changes/s median %.2f max %.2f; min bitrate median %.0f worst %.0f kbps; mean bitrate median %.0f kbps; FEC mean median %.1f%%\n",
-        p3 ? "P3-like" : "P2-like", percentile(rates, 0.5), percentile(rates, 1.0), percentile(mins, 0.5), percentile(mins, 0.0),
-        percentile(means, 0.5), percentile(fecs, 0.5));
+    say("%s x20 seeds: changes/s median %.2f max %.2f; min bitrate median %.0f worst %.0f kbps; mean bitrate median %.0f kbps; FEC mean median %.1f%%\n", p3 ? "P3-like" : "P2-like", percentile(rates, 0.5), percentile(rates, 1.0), percentile(mins, 0.5), percentile(mins, 0.0), percentile(means, 0.5), percentile(fecs, 0.5));
   }
 }
 
