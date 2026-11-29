@@ -28,17 +28,14 @@ function(noah_patch_target_source target source patch)
 
     file(REMOVE_RECURSE "${stage}")
     file(MAKE_DIRECTORY "${stage}" "${out_dir}")
-    # Normalize both to LF so a CRLF checkout (core.autocrlf) cannot break the patch
-    file(READ "${source}" text)
-    string(REPLACE "\r\n" "\n" text "${text}")
-    file(WRITE "${stage}/${source_name}" "${text}")
-    file(READ "${patch}" text)
-    string(REPLACE "\r\n" "\n" text "${text}")
-    file(WRITE "${stage}/${patch_name}.patch" "${text}")
+    # Byte-exact copies (file(WRITE) may write CRLF on Windows)
+    file(COPY_FILE "${source}" "${stage}/${source_name}")
+    file(COPY_FILE "${patch}" "${stage}/${patch_name}.patch")
 
     # Outside any repository, git apply behaves like patch(1) relative to the working
     # directory. The ceiling stops git from finding a repository above the stage.
-    set(git_apply "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${root}" "${GIT_EXECUTABLE}" apply --whitespace=nowarn)
+    # --ignore-whitespace lets the LF patch apply to a CRLF checkout (core.autocrlf).
+    set(git_apply "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${root}" "${GIT_EXECUTABLE}" apply --ignore-whitespace --whitespace=nowarn)
     execute_process(COMMAND ${git_apply} --check "${patch}"
             WORKING_DIRECTORY "${stage}" RESULT_VARIABLE rc ERROR_VARIABLE err)
     if(NOT rc EQUAL 0)
