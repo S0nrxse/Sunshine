@@ -112,19 +112,37 @@ namespace abr {
     *this = {};
   }
 
-  std::uint32_t rtt_sample_estimator_t::update(std::uint32_t srtt_ms) {
-    if (!previous_) {
-      previous_ = srtt_ms;
-      return std::max<std::uint32_t>(srtt_ms, 1);
+  std::uint32_t rtt_sample_estimator_t::update(std::uint32_t srtt_ms, std::uint32_t rttvar_ms) {
+    const auto smoothed = std::clamp<std::uint32_t>(srtt_ms, 1, 60'000);
+    const auto previous = previous_;
+    previous_ = std::make_pair(srtt_ms, rttvar_ms);
+    if (!previous || *previous == *previous_) {
+      // First reading, or no acknowledgement since the last one
+      return smoothed;
     }
 
-    // ENet moves the smoothed RTT by ceil(diff / 8), so a change of d means |diff| is in
-    // [8|d| - 7, 8|d|]; use the middle of that range
-    const auto previous = static_cast<std::int64_t>(*previous_);
-    const auto change = static_cast<std::int64_t>(srtt_ms) - previous;
-    const auto sample = previous + 8 * change - (change > 0 ? 4 : change < 0 ? -4 :
-                                                                               0);
-    previous_ = srtt_ms;
+    // Find d = |sample - previous srtt| such that one ENet update gives both new values:
+    // ceil(d / 8) == |srtt change| and ceil(d / 4) == rttvar - (rttvar_prev - ceil(rttvar_prev / 4))
+    const auto srtt_prev = static_cast<std::int64_t>(previous->first);
+    const auto rttvar_prev = static_cast<std::int64_t>(previous->second);
+    const auto change = static_cast<std::int64_t>(srtt_ms) - srtt_prev;
+    const auto steps = change < 0 ? -change : change;
+    const auto quarters = static_cast<std::int64_t>(rttvar_ms) - (rttvar_prev - (rttvar_prev + 3) / 4);
+
+    auto lo = std::max<std::int64_t>({0, 8 * steps - 7, 4 * quarters - 3});
+    auto hi = std::min<std::int64_t>(8 * steps, 4 * quarters);
+    if (change < 0) {
+      // ENet never records a sample below 1 ms
+      hi = std::min<std::int64_t>(hi, srtt_prev - 1);
+    }
+    if (lo > hi) {
+      // Several acknowledgements (or none that ENet's arithmetic allows): the combined change
+      // cannot be scaled back into one sample, so fall back to the smoothed value
+      return smoothed;
+    }
+
+    const auto d = (lo + hi) / 2;
+    const auto sample = change < 0 ? srtt_prev - d : srtt_prev + d;
     return static_cast<std::uint32_t>(std::clamp<std::int64_t>(sample, 1, 60'000));
   }
 

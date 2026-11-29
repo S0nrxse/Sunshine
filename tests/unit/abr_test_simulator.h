@@ -8,12 +8,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <random>
 #include <vector>
 
 // local includes
 #include <src/abr/abr_controller.h>
+#include <src/abr/abr_feedback.h>
 
 namespace abr_test {
 
@@ -43,6 +45,7 @@ namespace abr_test {
     abr::decision_t decision;  ///< Controller decision.
     double queue_delay_ms;  ///< True queueing delay at the bottleneck.
     std::uint32_t lost;  ///< Packets lost on this tick (reported on the next one).
+    int acks = 0;  ///< ENet acknowledgements processed on this tick (`enet_rtt` mode only).
   };
 
   /**
@@ -91,6 +94,7 @@ namespace abr_test {
       const double bits_in = wire_kbps * tick_ms;
       const double queue_limit = capacity * link_.queue_ms;
 
+      const double queue_bits_before = queue_bits_;
       queue_bits_ += bits_in - capacity * tick_ms;
       double overflow = 0.0;
       if (queue_bits_ > queue_limit) {
@@ -116,6 +120,11 @@ namespace abr_test {
         srtt_ += (rtt - srtt_) / 8.0;
       }
 
+      int acks = 0;
+      if (enet_rtt) {
+        acks = enet_tick(queue_bits_before + bits_in - overflow - queue_bits_, capacity);
+      }
+
       abr::tick_input_t input;
       input.now_ms = now_;
       input.packets_sent = packets;
@@ -127,9 +136,16 @@ namespace abr_test {
       input.rtt_sample_ms = static_cast<std::uint32_t>(std::lround(std::max(1.0, rtt)));
       input.srtt_ms = static_cast<std::uint32_t>(std::lround(srtt_));
       input.rttvar_ms = static_cast<std::uint32_t>(std::lround(rttvar_));
+      if (enet_rtt) {
+        // What Sunshine does: ENet's smoothed values through the raw-sample estimator
+        input.rtt_valid = enet_srtt_ > 0;
+        input.srtt_ms = enet_srtt_;
+        input.rttvar_ms = enet_rttvar_;
+        input.rtt_sample_ms = input.rtt_valid ? estimator_.update(enet_srtt_, enet_rttvar_) : 0;
+      }
       pending_lost_ = lost;
 
-      history.push_back(step_t {now_, input, controller.update(input), queue_delay, lost});
+      history.push_back(step_t {now_, input, controller.update(input), queue_delay, lost, acks});
       return history.back();
     }
 
@@ -165,7 +181,90 @@ namespace abr_test {
     abr::controller_t controller;  ///< Controller under test.
     std::vector<step_t> history;  ///< Every simulated tick.
 
+    /**
+     * @brief Model the host's RTT as Sunshine sees it instead of giving the controller exact samples.
+     *
+     * The host sends one ENet ping per tick. Pings wait in the bottleneck queue behind the video
+     * (FIFO), and their acknowledgements update ENet's integer smoothed RTT and variance when they
+     * arrive. A draining queue releases several acknowledgements within one tick, as on a real
+     * link. The controller gets `abr::rtt_sample_estimator_t`'s output, like `stream_state_t`.
+     */
+    bool enet_rtt = false;
+
   private:
+    /**
+     * @brief Host ping waiting in the bottleneck queue.
+     */
+    struct queued_ping_t {
+      double sent;  ///< Send time.
+      double position;  ///< Cumulative served bits at which it leaves the queue.
+    };
+
+    /**
+     * @brief Acknowledgement on its way back to the host.
+     */
+    struct ack_t {
+      double arrival;  ///< Arrival time at the host.
+      double sent;  ///< Send time of the ping.
+    };
+
+    /**
+     * @brief Apply one acknowledgement exactly as ENet does (`enet_protocol_handle_acknowledge()`).
+     *
+     * @param rtt Raw RTT sample.
+     */
+    void enet_acknowledge(std::uint32_t rtt) {
+      rtt = std::max<std::uint32_t>(rtt, 1);
+      if (enet_srtt_ == 0) {
+        enet_srtt_ = rtt;
+        enet_rttvar_ = (rtt + 1) / 2;
+        return;
+      }
+      enet_rttvar_ -= (enet_rttvar_ + 3) / 4;
+      if (rtt >= enet_srtt_) {
+        const auto diff = rtt - enet_srtt_;
+        enet_rttvar_ += (diff + 3) / 4;
+        enet_srtt_ += (diff + 7) / 8;
+      } else {
+        const auto diff = enet_srtt_ - rtt;
+        enet_rttvar_ += (diff + 3) / 4;
+        enet_srtt_ -= (diff + 7) / 8;
+      }
+    }
+
+    /**
+     * @brief Move host pings through the queue, deliver due acknowledgements and send the next ping.
+     *
+     * @param served_bits Bits the bottleneck served during this tick.
+     * @param capacity Bottleneck capacity during this tick (kbps, i.e. bits per ms).
+     * @return Acknowledgements processed on this tick.
+     */
+    int enet_tick(double served_bits, double capacity) {
+      const double tick_start = static_cast<double>(now_ - tick_ms);
+      const double served_start = served_bits_;
+      served_bits_ += std::max(0.0, served_bits);
+
+      while (!pings_.empty() && pings_.front().position <= served_bits_ + 1e-6) {
+        const auto ping = pings_.front();
+        pings_.pop_front();
+        const double left = std::max(ping.sent, tick_start + std::max(0.0, ping.position - served_start) / capacity);
+        acks_.push_back(ack_t {left + link_.base_rtt_ms + link_.extra_delay_ms(static_cast<std::int64_t>(ping.sent), rng_), ping.sent});
+      }
+
+      std::sort(acks_.begin(), acks_.end(), [](const ack_t &a, const ack_t &b) {
+        return a.arrival < b.arrival;
+      });
+      int processed = 0;
+      while (!acks_.empty() && acks_.front().arrival <= static_cast<double>(now_)) {
+        enet_acknowledge(static_cast<std::uint32_t>(std::lround(acks_.front().arrival - acks_.front().sent)));
+        acks_.erase(acks_.begin());
+        ++processed;
+      }
+
+      pings_.push_back(queued_ping_t {static_cast<double>(now_), served_bits_ + queue_bits_});
+      return processed;
+    }
+
     link_t link_;  ///< Network path.
     std::mt19937 rng_;  ///< Random source.
     std::int64_t now_ = 0;  ///< Current time.
@@ -173,6 +272,12 @@ namespace abr_test {
     double srtt_ = -1.0;  ///< Smoothed RTT.
     double rttvar_ = 0.0;  ///< RTT variance.
     std::uint32_t pending_lost_ = 0;  ///< Losses waiting to be reported.
+    double served_bits_ = 0.0;  ///< Cumulative bits served by the bottleneck (`enet_rtt` mode).
+    std::deque<queued_ping_t> pings_;  ///< Host pings in the bottleneck queue (`enet_rtt` mode).
+    std::vector<ack_t> acks_;  ///< Acknowledgements in flight (`enet_rtt` mode).
+    std::uint32_t enet_srtt_ = 0;  ///< ENet `roundTripTime` (`enet_rtt` mode, 0 before the first ack).
+    std::uint32_t enet_rttvar_ = 0;  ///< ENet `roundTripTimeVariance` (`enet_rtt` mode).
+    abr::rtt_sample_estimator_t estimator_;  ///< Raw-sample recovery as in `stream_state_t` (`enet_rtt` mode).
   };
 
   /**

@@ -7,11 +7,13 @@
 #include "../tests_common.h"
 
 // standard includes
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include <random>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -72,6 +74,54 @@ namespace {
    */
   std::string_view view(const std::vector<std::uint8_t> &bytes) {
     return {reinterpret_cast<const char *>(bytes.data()), bytes.size()};
+  }
+
+  /**
+   * @brief ENet's per-peer RTT state, updated exactly like `enet_protocol_handle_acknowledge()`.
+   */
+  struct enet_rtt_t {
+    std::uint32_t srtt;  ///< `roundTripTime`.
+    std::uint32_t rttvar;  ///< `roundTripTimeVariance`.
+
+    /**
+     * @brief Apply one acknowledgement.
+     *
+     * @param sample Raw RTT of the acknowledged packet.
+     */
+    void ack(std::uint32_t sample) {
+      sample = std::max<std::uint32_t>(sample, 1);
+      rttvar -= (rttvar + 3) / 4;
+      const auto diff = sample >= srtt ? sample - srtt : srtt - sample;
+      rttvar += (diff + 3) / 4;
+      if (sample >= srtt) {
+        srtt += (diff + 7) / 8;
+      } else {
+        srtt -= (diff + 7) / 8;
+      }
+    }
+
+    /**
+     * @brief Apply several acknowledgements that land between two controller ticks.
+     *
+     * @param samples Raw RTTs in arrival order.
+     */
+    void ack_all(const std::vector<std::uint32_t> &samples) {
+      for (const auto sample : samples) {
+        ack(sample);
+      }
+    }
+  };
+
+  /**
+   * @brief An estimator that has seen one ENet state.
+   *
+   * @param enet ENet state.
+   * @return Estimator primed with that state.
+   */
+  abr::rtt_sample_estimator_t primed(const enet_rtt_t &enet) {
+    abr::rtt_sample_estimator_t estimator;
+    estimator.update(enet.srtt, enet.rttvar);
+    return estimator;
   }
 
 }  // namespace
@@ -182,19 +232,108 @@ TEST(AbrFeedbackTests, ControlPacketCarriesFrameFecStatus) {
 }
 
 TEST(AbrFeedbackTests, RecoversRawRttFromEnetSmoothing) {
-  abr::rtt_sample_estimator_t estimator;
-  EXPECT_EQ(estimator.update(30), 30u);
-  EXPECT_EQ(estimator.update(30), 30u);
+  enet_rtt_t enet {30, 5};
+  auto estimator = primed(enet);
+  // No acknowledgement since the last tick: the smoothed value
+  EXPECT_EQ(estimator.update(enet.srtt, enet.rttvar), 30u);
 
-  // ENet: a 110 ms sample moves a 30 ms srtt by (80 + 7) / 8 = 10, so the sample was 103-110 ms
-  EXPECT_EQ(estimator.update(40), 106u);
-  // A 30 ms sample moves it back by (10 + 7) / 8 = 2, so the sample was 24-31 ms
-  EXPECT_EQ(estimator.update(38), 28u);
-  // Never below 1 ms
-  EXPECT_EQ(estimator.update(1), 1u);
+  // One acknowledgement per tick: the raw sample, within the 4 ms ENet's rounding leaves
+  for (const std::uint32_t sample : {110u, 30u, 31u, 12u, 200u, 45u, 1u, 60u, 60u, 29u}) {
+    enet.ack(sample);
+    const auto estimate = estimator.update(enet.srtt, enet.rttvar);
+    EXPECT_NEAR(static_cast<double>(estimate), static_cast<double>(sample), 2.0) << "sample " << sample;
+  }
 
   abr::rtt_sample_estimator_t zero;
-  EXPECT_EQ(zero.update(0), 1u);
+  EXPECT_EQ(zero.update(0, 0), 1u);
+}
+
+TEST(AbrFeedbackTests, RecoversEverySingleAcknowledgement) {
+  for (std::uint32_t srtt = 1; srtt <= 150; ++srtt) {
+    for (std::uint32_t rttvar = 0; rttvar <= 60; rttvar += 3) {
+      for (std::uint32_t sample = 1; sample <= 400; ++sample) {
+        enet_rtt_t enet {srtt, rttvar};
+        auto estimator = primed(enet);
+        enet.ack(sample);
+        const auto estimate = static_cast<std::int64_t>(estimator.update(enet.srtt, enet.rttvar));
+        ASSERT_LE(std::abs(estimate - static_cast<std::int64_t>(sample)), 2) << "srtt " << srtt << " rttvar " << rttvar << " sample " << sample;
+      }
+    }
+  }
+}
+
+TEST(AbrFeedbackTests, SeveralAcksWhileTheQueueDrainsNeverGiveAnImpossibleRtt) {
+  // S4 smoke run, t = 50.3 s: srtt 130 -> 113 and rttvar 8 -> 36 in one tick. Read as one
+  // update this was 130 + 8 * -17 + 4 = -2 ms, clamped to a "valid" 1 ms sample that became the
+  // 30 s base RTT. No single acknowledgement moves both values like that.
+  abr::rtt_sample_estimator_t s4;
+  s4.update(130, 8);
+  EXPECT_EQ(s4.update(113, 36), 113u);
+  // The next tick had one acknowledgement again: 113 -> 102, 36 -> 48 is a ~30 ms sample
+  EXPECT_NEAR(static_cast<double>(s4.update(102, 48)), 30.0, 2.0);
+
+  // A drain releases the delayed acknowledgements together, newest (shortest) last
+  enet_rtt_t enet {130, 8};
+  auto estimator = primed(enet);
+  enet.ack_all({118, 75, 32});
+  const auto estimate = estimator.update(enet.srtt, enet.rttvar);
+  EXPECT_EQ(estimate, enet.srtt);
+  EXPECT_GE(estimate, 32u);
+}
+
+TEST(AbrFeedbackTests, SeveralAcksWhileTheRttRisesDoNotOvershoot) {
+  // S4 smoke run, t = 30.3 s: srtt 27 -> 55 and rttvar 8 -> 50 in one tick. Read as one update
+  // this was a 247 ms sample, beyond the queue the link had; the next single-ack ticks gave
+  // 140-150 ms.
+  abr::rtt_sample_estimator_t s4;
+  s4.update(27, 8);
+  EXPECT_EQ(s4.update(55, 50), 55u);
+
+  // A stall on the return path releases three acknowledgements at once: 280, 180 and 80 ms.
+  // Read as one update this would be 30 + 8 * 48 - 4 = 410 ms, more than any of them.
+  enet_rtt_t enet {30, 2};
+  auto estimator = primed(enet);
+  enet.ack_all({280, 180, 80});
+  const auto estimate = estimator.update(enet.srtt, enet.rttvar);
+  EXPECT_EQ(estimate, enet.srtt);
+  EXPECT_LE(estimate, 280u);
+}
+
+TEST(AbrFeedbackTests, RandomAckBurstsStayWithinTheSamplesEnetHasSeen) {
+  std::mt19937 rng {7};
+  std::uniform_int_distribution<int> acks_per_tick {0, 4};
+  enet_rtt_t enet {40, 10};
+  auto estimator = primed(enet);
+  std::uint32_t seen_min = enet.srtt;
+  std::uint32_t seen_max = enet.srtt;
+  int single = 0;
+  int fallbacks = 0;
+  for (int tick = 0; tick < 100'000; ++tick) {
+    // A queue that fills and drains: base 20 ms plus up to 150 ms
+    std::uniform_int_distribution<std::uint32_t> rtt {20, 20 + static_cast<std::uint32_t>(tick % 300 < 150 ? tick % 150 : 150 - tick % 150)};
+    std::vector<std::uint32_t> samples(static_cast<std::size_t>(acks_per_tick(rng)));
+    for (auto &sample : samples) {
+      sample = rtt(rng);
+      seen_min = std::min(seen_min, sample);
+      seen_max = std::max(seen_max, sample);
+    }
+    enet.ack_all(samples);
+    const auto estimate = estimator.update(enet.srtt, enet.rttvar);
+    ASSERT_GE(estimate, 1u);
+    if (samples.size() == 1) {
+      ++single;
+      ASSERT_LE(std::abs(static_cast<int>(estimate) - static_cast<int>(samples[0])), 2) << "tick " << tick;
+    } else if (estimate == enet.srtt) {
+      ++fallbacks;
+    }
+    if (samples.empty() || estimate == enet.srtt) {
+      // The smoothed RTT is a weighted average of raw samples, so it never leaves their range
+      ASSERT_GE(estimate, seen_min) << "tick " << tick;
+      ASSERT_LE(estimate, seen_max) << "tick " << tick;
+    }
+  }
+  EXPECT_GT(single, 10'000);
+  EXPECT_GT(fallbacks, 10'000);
 }
 
 TEST(AbrFeedbackTests, PacingMatchesUpstreamWhenDisabled) {
