@@ -3,7 +3,7 @@
 Owner: ABR agent. Branch `noah/abr`. Read with [GOALS.md](GOALS.md) and [COORDINATION.md](COORDINATION.md).
 
 Status (2026-11-28):
-- Implemented and unit-tested on Linux (44 ABR tests, plus the full upstream suite).
+- Implemented and unit-tested on Linux (50 ABR tests, plus the full upstream suite).
 - Simulated against models of the GOALS profiles (numbers below).
 - Not yet measured on a real stream. BENCH and the lead do that.
 
@@ -90,6 +90,12 @@ u8  multiFecBlockCount
     the estimate is off. The controller's base guard (section 2) catches the cases that would matter most.
   - ENet's acknowledgement count is not a usable signal: duplicate acknowledgements (after a retransmission)
     also update the RTT, and other reliable traffic shares the peer, so list sizes do not count RTT updates.
+- **On Windows the host RTT is quantized to ~15.6 ms.** ENet's `enet_time_get()` at this pin is `GetTickCount()`
+  (`enet/win32.c`), which `NtSetTimerResolution` does not refine. A ~32 ms path reads as 15.6, 31.3 or 46.9 ms,
+  so the 30 s minimum sits one quantum below the typical sample and an idle path shows `q` ≈ 16 ms, just above the
+  15 ms clean limit. In the S4 smoke run after the reconstruction fix, this alone blocked every increase. See
+  `noah/bench/results/rttfix-20261128.md`. Not fixed yet: it needs either a millisecond ENet clock (a
+  moonlight-common-c fork) or a quantization-aware controller.
 - The RTT includes the client's ACK scheduling (its control receive thread). This adds a few ms of noise but
   does not bias the queueing-delay signal, which is relative to the minimum.
 
@@ -289,7 +295,7 @@ Logs (info level):
 
 ## 4. Verification
 
-- `test_sunshine --gtest_filter='Abr*'` runs 44 tests: controller scenarios, feedback parsing, link, session and
+- `test_sunshine --gtest_filter='Abr*'` runs 50 tests: controller scenarios, feedback parsing, link, session and
   metrics, and config parsing.
 - The full Linux suite and `ConfigConsistencyTest` were run on NOAH in an Ubuntu 24.04 / GCC 14 container.
 - The Windows build of `noah/abr` goes through `noah/build/build-windows.ps1`.
