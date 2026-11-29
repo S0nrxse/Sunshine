@@ -144,6 +144,9 @@ def run_summary(run_dir, profile, meta):
         "host_latency_median_ms": r(pct(hl, 50), 2),
         "host_latency_p95_ms": r(pct(hl, 95), 2),
         "idr_frames_received": sum(1 for f in ok if f["type"] == "I"),
+        # Instrumented client (results/decodefail-20261129.md): frames with FEC-rebuilt shards, of those
+        # P frames with inserted bytes (zero_run >= 16) and frames the decoder rejected. None for older clients.
+        **fec_frame_counts(rng),
         "clock_ratio_host_per_client": r(clock_ratio, 5),
     })
 
@@ -280,6 +283,16 @@ def run_summary(run_dir, profile, meta):
 
 
 ABR_FILE_RE = re.compile(r"abr_(\d+)_(\d{12,})\.csv$")
+
+
+def fec_frame_counts(frames):
+    if not frames or "fec_shards" not in frames[0]:
+        return {"fec_rebuilt_frames": None, "fec_corrupt_frames": None, "fec_rejected_frames": None}
+    fec = [f for f in frames if f["result"] != "lost" and int(f.get("fec_shards") or 0) > 0]
+    corrupt = (sum(1 for f in fec if f["type"] == "P" and int(f.get("zero_run") or -1) >= 16)
+               if "zero_run" in frames[0] else None)
+    return {"fec_rebuilt_frames": len(fec), "fec_corrupt_frames": corrupt,
+            "fec_rejected_frames": sum(1 for f in fec if f["result"] in ("send_fail", "recv_fail"))}
 
 
 def abr_csv_metrics(run_dir, meta, t0_ms, warm, dur, profile):
@@ -463,6 +476,9 @@ METRICS = [
     ("stall_count", "Stalls", "lower"),
     ("stall_ms_per_min", "Stall ms/min", "lower"),
     ("idr_requests", "IDR requests", "lower"),
+    ("fec_rebuilt_frames", "Frames with FEC-rebuilt shards", None),
+    ("fec_corrupt_frames", "  of those corrupt (zero_run >= 16)", "lower"),
+    ("fec_rejected_frames", "  of those rejected by the decoder", "lower"),
     ("rfi_requests", "RFI requests", "lower"),
     ("host_latency_median_ms", "Host latency median ms", "lower"),
     ("host_latency_p95_ms", "Host latency p95 ms", "lower"),

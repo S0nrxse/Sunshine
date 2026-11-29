@@ -134,6 +134,15 @@ def ensure_hold(hours):
         subprocess.run(["mb", "hold", f"{int(hours + 1)}h"], check=False)
 
 
+def owner_stream_active():
+    """Between runs our client has quit, so a bound UDP 47998 means someone else streams. Two checks 10 s
+    apart, so the tail of our own session teardown is not mistaken for one."""
+    if pc_status().get("sunshine_streaming") != "True":
+        return False
+    time.sleep(10)
+    return pc_status().get("sunshine_streaming") == "True"
+
+
 def cmd_check(a):
     st = pc_status()
     log(f"PC: windows_ssh={st.get('windows_ssh')} console_user={st.get('console_user')!r} "
@@ -336,49 +345,61 @@ def sunshine_log_since(offset):
     return remote.ps(script, timeout=60, check=False)
 
 
+def run_seconds(a, profile):
+    """Run length for a profile. --quick shortens runs, but a one-off capacity schedule (P4: drop at 30 s,
+    back at 50 s) needs the event plus 10 s of recovery, so it gets at least last step + 10 s."""
+    secs = a.seconds
+    sched = profile.get("capacity_schedule")
+    if a.quick and sched and not sched.get("repeat_s"):
+        secs = max(secs, int(sched["steps"][-1][0]) + 10)
+    return secs
+
+
 def run_one(sess, armd, prof_id, bitrate, rep, a, run_idx):
     arm = armd["name"]
     profile = json.loads((HERE / "profiles" / f"{prof_id}.json").read_text())
+    secs = run_seconds(a, profile)
     name = f"{run_idx:03d}-{prof_id}-{bitrate // 1000}M-{arm}-r{rep}"
     local = sess["local"] / name
     local.mkdir(parents=True)
     wsl_dir = f"{sess['wsl']}/{name}"
     remote.wsl(f"mkdir -p {wsl_dir}")
     meta = {"run": name, "arm": arm, "profile": prof_id, "bitrate_kbps": bitrate, "rep": rep,
-            "seconds": a.seconds, "warmup_s": WARMUP_S, "quiet_limit_pct": QUIET_LIMIT,
+            "seconds": secs, "warmup_s": a.warmup, "quiet_limit_pct": QUIET_LIMIT, "quick": a.quick,
             "win_utc_offset_min": sess["tz"], "arm_identity": sess["arm_identity"].get(arm),
             "arm_build": armd["build"], "arm_overrides": arm_overrides(armd, sess["name"]),
             "functional": a.functional, "client_args": a.client_args, "client_variant": a.client_variant}
     # quiet host
     if not a.functional:
         wait_cpu_heavy_free()
-    q = quiet_sample(10)
+    q = quiet_sample(a.quiet_s)
     for attempt in range(6):
         if a.functional or q["avg"] <= QUIET_LIMIT:
             break
         log(f"background CPU {q['avg']:.1f}% > {QUIET_LIMIT}% ({q['top']}); waiting 30 s")
         time.sleep(30)
-        q = quiet_sample(10)
+        q = quiet_sample(a.quiet_s)
     meta["quiet"] = q
     log(f"run {name}: background CPU {q['avg']:.2f}%")
     off = sunshine_log_size()
     host_f = open(local / "host.csv", "w")
-    sampler = remote.ps_popen(f"& '{SAMPLER}' -Seconds {a.seconds + 40}", stdout=host_f)
+    tail_s = 12 if a.quick else 40  # sampler runs past the stream end (launch + quit); --quick trims the idle tail
+    sampler = remote.ps_popen(f"& '{SAMPLER}' -Seconds {secs + tail_s}", stdout=host_f)
     # The impairment controller waits for the client's stream_start file.
     imp = remote.wsl_popen(f"sudo python3 -I {WSL_BENCH}/netns/impair.py run {WSL_BENCH}/profiles/{prof_id}.json "
-                           f"--t0-file {wsl_dir}/stream_start --duration {a.seconds + 5} --log {wsl_dir}/impair.csv "
+                           f"--t0-file {wsl_dir}/stream_start --duration {secs + 5} --log {wsl_dir}/impair.csv "
                            f"--wait 90", stdout=subprocess.PIPE)
     time.sleep(2)
     t_start = time.time()
     cl = subprocess.run(remote.WSL_SSH + [client_cmd(
-        f"--app '{APP_NAME if not a.app else a.app}' --out {wsl_dir} --seconds {a.seconds} --bitrate {bitrate} "
+        f"--app '{APP_NAME if not a.app else a.app}' --out {wsl_dir} --seconds {secs} --bitrate {bitrate} "
         f"--width 1920 --height 1080 --fps 60 --iface bc0 {a.client_args}", a.client_variant)],
         capture_output=True, text=True,
-        timeout=a.seconds + 180, stdin=subprocess.DEVNULL)
+        timeout=secs + 180, stdin=subprocess.DEVNULL)
     (local / "client.stderr").write_text(cl.stderr)
     log(f"client rc={cl.returncode}: {cl.stderr.strip().splitlines()[-1] if cl.stderr.strip() else ''}")
     try:
-        imp_out = imp.communicate(timeout=a.seconds + 120)
+        imp_out = imp.communicate(timeout=secs + 120)
         (local / "impair.stderr").write_text(imp_out[1] or "")
     except subprocess.TimeoutExpired:
         imp.kill()
@@ -386,7 +407,7 @@ def run_one(sess, armd, prof_id, bitrate, rep, a, run_idx):
                    check=False)
     # stop the sampler once the run is over
     try:
-        sampler.wait(timeout=max(5, a.seconds + 45 - (time.time() - t_start)))
+        sampler.wait(timeout=max(5, secs + tail_s + 5 - (time.time() - t_start)))
     except subprocess.TimeoutExpired:
         sampler.kill()
     host_f.close()
@@ -472,10 +493,13 @@ def cmd_run(a):
         run_idx = 0
         for prof, br in configs:
             for rep in range(1, a.reps + 1):
-                for arm in arms:
+                # --quick: ABBA order (reversed on even reps): still interleaved, one switch fewer per pair.
+                for arm in (arms[::-1] if a.quick and rep % 2 == 0 else arms):
                     run_idx += 1
                     remote.lock_heartbeat("service", token)
                     ensure_hold(2)
+                    if run_idx > 1 and owner_stream_active():
+                        raise SystemExit("a Sunshine stream is active between bench runs (the owner?); stopping")
                     if arm != current_arm:
                         switch_arm(armd[arm])
                         current_arm = arm
@@ -507,7 +531,8 @@ def cmd_run(a):
             log("service lock: " + remote.lock_release("service", token))
     meta = {"session": session, "date": datetime.now().isoformat(timespec="seconds"), "arms": arms,
             "arm_identity": sess["arm_identity"], "profiles": profiles, "reps": a.reps, "seconds": a.seconds,
-            "warmup_s": WARMUP_S, "stream": "1920x1080 60 fps HEVC, packet size 1392 requested (host cap 1256)",
+            "warmup_s": a.warmup, "quick": a.quick, "client_args": a.client_args,
+            "stream": "1920x1080 60 fps HEVC" + (f", client {a.client_args}" if a.client_args else ", packet size 1392 requested"),
             "workload": f"noah-bench-workload.mkv sha256 {CLIP_SHA256[:16]}…" if not a.app else f"app {a.app}",
             "functional": a.functional,
             "arm_defs": {n: {"build": armd[n]["build"], "overrides": arm_overrides(armd[n], session)} for n in arms},
@@ -608,6 +633,12 @@ def main():
     s.add_argument("--client-variant", choices=("stock", "fix"), default="stock",
                    help="client build: stock moonlight-common-c, or the recovered-shard-length patch")
     s.add_argument("--p1-ref-mbps", type=float, help="P4 recovery reference (base P1 video Mbps) if not in the session")
+    s.add_argument("--quick", action="store_true",
+                   help="short indicative preset: 30 s runs (P4 60 s), 5 s discarded, 2 reps, 20 Mbps only, ABBA "
+                        "interleaving, 5 s quiet-host sample (the 5%% limit still applies), shorter host-sampler "
+                        "tail; explicit --seconds/--reps win")
+    s.add_argument("--warmup", type=int, help="seconds discarded at the start of each run (default 10, --quick 5)")
+    s.add_argument("--quiet-s", type=int, help="pre-run quiet-host sample length (default 10, --quick 5)")
     s = sub.add_parser("netcal")
     s.add_argument("--profiles", default="P0,P1,P2,P3,P4,P5")
     s.add_argument("--seconds", type=int, default=60)
@@ -621,6 +652,16 @@ def main():
     s.add_argument("--down", action="store_true", help="also remove the bench namespaces and relays")
     s.add_argument("--arms", action="store_true", help="also switch to stock and remove the arm instances")
     a = p.parse_args()
+    if a.cmd == "run":
+        explicit = set(x.split("=")[0] for x in sys.argv if x.startswith("--"))
+        if a.quick:
+            if "--seconds" not in explicit:
+                a.seconds = 30
+            if "--reps" not in explicit:
+                a.reps = 2
+            a.no_40 = True
+        a.warmup = a.warmup if a.warmup is not None else (5 if a.quick else WARMUP_S)
+        a.quiet_s = a.quiet_s if a.quiet_s is not None else (5 if a.quick else 10)
     {"sync": cmd_sync, "check": cmd_check, "pair": cmd_pair, "run": cmd_run, "analyze": cmd_analyze, "netcal": cmd_netcal,
      "cleanup": cmd_cleanup}[a.cmd](a)
 
