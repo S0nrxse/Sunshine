@@ -113,9 +113,11 @@ stock config, no overrides).
 | Arm | Build | Overrides |
 | --- | --- | --- |
 | `base` | `63d35f702e` (upstream `v2026.914.233613`, same pipeline) | none |
-| `abr` | `85685fbc96` (`noah/main`) | `abr_enabled = enabled`, `abr_fec_min = 10`, `abr_fec_max = 40`, `abr_metrics_path = D:\sunshine-noah\bench-results\{session}\{arm}` |
-| `abr-pace100`, `abr-pace200` | `85685fbc96` | as `abr`, plus `noah_pacing_mbps = 100` / `200` |
+| `abr` | `dc0d5a00a5` (`noah/main` at `dc0d5a00`) | `abr_enabled = enabled`, `abr_fec_min = 10`, `abr_fec_max = 40`, `abr_metrics_path = D:\sunshine-noah\bench-results\{session}\{arm}` |
+| `abr-pace100`, `abr-pace200` | `dc0d5a00a5` | as `abr`, plus `noah_pacing_mbps = 100` / `200` |
 | `stock` | `C:\Program Files\Sunshine` | none |
+| `abr-fec20` | `dc0d5a00a5` | as `abr`, but `abr_fec_min = abr_fec_max = 20` (fixed FEC; the 2026-11-29 tuning round) |
+| `fork-off` | `dc0d5a00a5` | none (diagnostic: fork build with every fork option off) |
 
 How overrides are applied without touching the stock config: BUILD's builds read
 `C:\Program Files\Sunshine\config` through a `config` junction, and `sunshinesvc.exe` starts

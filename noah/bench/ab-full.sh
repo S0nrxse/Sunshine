@@ -8,7 +8,26 @@ cd "$(dirname "$(readlink -f "$0")")/../.."
 R="python3 noah/bench/run.py"
 st=$(gamingpc status 2>/dev/null)
 if ! grep -q '^console_user: .\+' <<<"$st"; then echo "nobody is logged in at the PC console; not starting" >&2; exit 2; fi
-step() { echo "=== $(date +%H:%M:%S) $*"; "$@"; rc=$?; echo "=== rc=$rc"; [ $rc -eq 0 ] || exit $rc; }
+console_user() { gamingpc status 2>/dev/null | sed -n 's/^console_user: *//p'; }
+# Run one session; if the console session goes away (2 checks in a row, 60 s apart), interrupt it
+# (SIGTERM: run.py's finally block restores apps.json, switches to stock and releases the lock), then clean up.
+step() {
+  echo "=== $(date +%H:%M:%S) $*"
+  "$@" & local pid=$! miss=0
+  while kill -0 "$pid" 2>/dev/null; do
+    for _ in $(seq 1 12); do kill -0 "$pid" 2>/dev/null || break; sleep 5; done
+    kill -0 "$pid" 2>/dev/null || break
+    if [ -z "$(console_user)" ]; then miss=$((miss + 1)); else miss=0; fi
+    if [ "$miss" -ge 2 ]; then
+      echo "=== $(date +%H:%M:%S) console session gone: stopping the session and restoring stock"
+      kill -TERM "$pid"; wait "$pid"
+      $R cleanup --down --arms
+      exit 4
+    fi
+  done
+  wait "$pid"; local rc=$?
+  echo "=== rc=$rc"; [ $rc -eq 0 ] || exit $rc
+}
 idle_ok() {  # the owner is not using the PC: no stream, console input idle >= 5 min
   local s idle; s=$(gamingpc status 2>/dev/null)
   grep -q '^sunshine_streaming: True' <<<"$s" && return 1

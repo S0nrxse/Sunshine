@@ -19,6 +19,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import ssl
 import subprocess
 import sys
@@ -574,7 +575,14 @@ def cmd_cleanup(a):
     log("service lock: " + str(remote.lock_owner("service")))
 
 
+def _on_sigterm(signum, frame):
+    # A watchdog (ab-full.sh) stops a session with SIGTERM; raising here runs cmd_run's finally block
+    # (impairment cleared, apps.json restored, stock switched back, service lock released).
+    raise SystemExit(143)
+
+
 def main():
+    signal.signal(signal.SIGTERM, _on_sigterm)
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("sync")

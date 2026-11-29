@@ -1,0 +1,11 @@
+{
+  "description": "Tuning round 1 (config only): as abr, but FEC fixed at upstream's 20% (abr_fec_min = abr_fec_max = 20); ABR bitrate control unchanged",
+  "ref": "noah/main@dc0d5a00",
+  "build": "dc0d5a00a5",
+  "overrides": {
+    "abr_enabled": "enabled",
+    "abr_fec_min": 20,
+    "abr_fec_max": 20,
+    "abr_metrics_path": "D:\\sunshine-noah\\bench-results\\{session}\\{arm}"
+  }
+}

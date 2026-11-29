@@ -1,0 +1,6 @@
+{
+  "description": "Diagnostic: the fork build with every fork feature off (no overrides; QPC ENet clock still compiled in)",
+  "ref": "noah/main@dc0d5a00",
+  "build": "dc0d5a00a5",
+  "overrides": {}
+}
