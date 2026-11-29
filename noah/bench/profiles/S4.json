@@ -1,0 +1,33 @@
+{
+  "id": "S4",
+  "name": "smoke-capacity-drop",
+  "seed": 1104,
+  "models": "functional smoke test only (not a GOALS profile): P4 with the drop below a static desktop stream's ~5 Mbps",
+  "rtt_ms": 30,
+  "jitter": {
+    "dist": "normal",
+    "sigma_ms": 2,
+    "direction": "down"
+  },
+  "loss_random_pct": 0.1,
+  "cap_down_mbps": 60,
+  "cap_up_mbps": 60,
+  "queue_ms": 150,
+  "capacity_schedule": {
+    "direction": "down",
+    "steps": [
+      [
+        0,
+        60
+      ],
+      [
+        30,
+        2
+      ],
+      [
+        50,
+        60
+      ]
+    ]
+  }
+}
