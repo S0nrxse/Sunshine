@@ -82,6 +82,7 @@ noah/bench/run.py run --arms stock,<build-id> --profiles P0,P1,P2,P3,P4,P5 --rep
 # Unmeasured smoke test (ignores the cpu-heavy lock and background load), e.g. at the login screen:
 noah/bench/run.py run --functional --app Desktop --profiles P3 --reps 1 --seconds 30 --bitrate 20000
 
+noah/bench/ab-full.sh   # the whole GOALS A/B sequence (base,abr; pacing; stock; soak), ~4.5 h
 noah/bench/run.py analyze ~/.local/share/noah-bench/results/<session>   # recompute the report
 noah/bench/run.py cleanup --backup 'D:\sunshine-noah\bench\backup\apps.json.<stamp>' --down --arms  # after a crash
 ```
