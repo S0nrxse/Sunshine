@@ -1,0 +1,55 @@
+--- a/win32.c
++++ b/win32.c
+@@ -46,12 +46,36 @@
+ static LPFN_WSARECVMSG pfnWSARecvMsg;
+ 
+ 
++/* Sunshine-NOAH: millisecond clock. GetTickCount () advances in steps of the system
++   clock tick (~15.6 ms) whatever timer resolution the process requests, which quantizes
++   every RTT sample. QueryPerformanceCounter () is monotonic with sub-microsecond
++   resolution and is available to UWP apps too. */
++static LARGE_INTEGER timeFrequency;
++
++static enet_uint32
++enet_time_get_ms (void)
++{
++    LARGE_INTEGER counter;
++
++    if (timeFrequency.QuadPart == 0)
++      QueryPerformanceFrequency (& timeFrequency);
++
++    QueryPerformanceCounter (& counter);
++
++    /* Milliseconds since boot, truncated to 32 bits like GetTickCount (), without
++       overflowing the 64-bit product */
++    return (enet_uint32) ((counter.QuadPart / timeFrequency.QuadPart) * 1000 +
++                          ((counter.QuadPart % timeFrequency.QuadPart) * 1000) / timeFrequency.QuadPart);
++}
++
+ int
+ enet_initialize (void)
+ {
+     WORD versionRequested = MAKEWORD (2, 0);
+     WSADATA wsaData;
+ 
++    QueryPerformanceFrequency (& timeFrequency);
++
+     if (WSAStartup (versionRequested, & wsaData))
+        return -1;
+ 
+@@ -118,13 +142,13 @@
+ enet_uint32
+ enet_time_get (void)
+ {
+-    return (enet_uint32) GetTickCount () - timeBase;
++    return enet_time_get_ms () - timeBase;
+ }
+ 
+ void
+ enet_time_set (enet_uint32 newTimeBase)
+ {
+-    timeBase = (enet_uint32) GetTickCount () - newTimeBase;
++    timeBase = enet_time_get_ms () - newTimeBase;
+ }
+ 
+ int

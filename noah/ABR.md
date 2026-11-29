@@ -90,12 +90,29 @@ u8  multiFecBlockCount
     the estimate is off. The controller's base guard (section 2) catches the cases that would matter most.
   - ENet's acknowledgement count is not a usable signal: duplicate acknowledgements (after a retransmission)
     also update the RTT, and other reliable traffic shares the peer, so list sizes do not count RTT updates.
-- **On Windows the host RTT is quantized to ~15.6 ms.** ENet's `enet_time_get()` at this pin is `GetTickCount()`
-  (`enet/win32.c`), which `NtSetTimerResolution` does not refine. A ~32 ms path reads as 15.6, 31.3 or 46.9 ms,
-  so the 30 s minimum sits one quantum below the typical sample and an idle path shows `q` ≈ 16 ms, just above the
-  15 ms clean limit. In the S4 smoke run after the reconstruction fix, this alone blocked every increase. See
-  `noah/bench/results/rttfix-20261128.md`. Not fixed yet: it needs either a millisecond ENet clock (a
-  moonlight-common-c fork) or a quantization-aware controller.
+- **Windows ENet clock (fixed by a build patch).** At this pin ENet's `enet_time_get()` on Windows was
+  `GetTickCount()` (`enet/win32.c`), which advances in ~15.6 ms system ticks whatever timer resolution the process
+  requests. A ~32 ms path read as 15.6, 31.3 or 46.9 ms. The 30 s minimum then sat one quantum below the typical
+  sample, an idle path showed `q` ≈ 16 ms (above the 15 ms clean limit), and in the S4 smoke run no increase was
+  possible (`noah/bench/results/rttfix-20261128.md`). The fork's Windows build now compiles `win32.c` from a copy
+  patched with `noah/patches/enet-win32-qpc-clock.patch`: `QueryPerformanceCounter()` milliseconds, still a
+  wrapping `enet_uint32` with the same base (`enet_time_set()`). The submodule stays pristine; see
+  `noah/patches/README.md`. Linux is unchanged (`unix.c` already has a millisecond clock).
+- **Other ENet timing on Windows with the millisecond clock.** All of it now behaves as ENet already does on Linux
+  and on the clients:
+  - Every duration ENet measures (time since send, timeouts, `enet_host_service()` waits) used to jump in 15.6 ms
+    steps, so it fired up to one tick early or late. It is now accurate to 1 ms.
+  - Retransmission timeout `srtt + min(srtt, 4·rttvar)`: the quantization inflated `rttvar` (samples jumped by
+    15.6 ms), so the timeout is now tighter, close to `srtt + 4·rttvar` of the real jitter. A reliable command is
+    resent when its acknowledgement is later than that. Retransmissions of the host's tiny control packets cost
+    one duplicate datagram each and do not affect the controller (duplicate acknowledgements are already handled
+    by the estimator).
+  - The disconnect limits (`timeoutMinimum` 5 s, `timeoutMaximum` 30 s, 32 attempts), the 500 ms keep-alive ping
+    and the 5 s throttle epoch are durations in milliseconds, so they are unchanged.
+  - Packet throttle (`rtt > lastRoundTripTime + 2·variance` throttles down): finer, since the variance is no
+    longer inflated. The host sends only reliable control messages, and the throttled reliable window always
+    allows at least one MTU in flight, so this cannot hold back a control message.
+  - Cost: `QueryPerformanceCounter()` is tens of nanoseconds, called a few times per `enet_host_service()`.
 - The RTT includes the client's ACK scheduling (its control receive thread). This adds a few ms of noise but
   does not bias the queueing-delay signal, which is relative to the minimum.
 
