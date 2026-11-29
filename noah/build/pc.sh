@@ -28,6 +28,18 @@ FLEET_SSH_CONFIG=${FLEET_SSH_CONFIG:-$HOME/.config/dafleet/ssh_config}
 AGENT=${NOAH_AGENT:-build}
 BIN='D:\sunshine-noah\bin'
 
+# Keep the PC on. Metal Bunny's powerd powers it off after ~25 idle minutes and
+# cannot see SSH-only work (builds, switches), so extend the shared hold to 3 h
+# whenever less than 90 min remain. Never shortens a longer hold; 'mb hold' also
+# wakes the PC if it is off. NOAH_NO_HOLD=1 skips this.
+keep_pc_on() {
+  [ "${NOAH_NO_HOLD:-0}" = 1 ] && return 0
+  command -v mb >/dev/null || return 0
+  local f=${MB_STATE:-$HOME/.local/state/metal-bunny}/gamingpc-hold until=0
+  [ -f "$f" ] && until=$(python3 -I -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("until", 0)))' "$f" 2>/dev/null || echo 0)
+  if [ "$until" -lt $(( $(date +%s) + 5400 )) ]; then mb hold 3h >&2 || true; fi
+}
+
 # Quote one argument for PowerShell (single quotes, '' escapes).
 psq() { local s=${1//\'/\'\'}; printf "'%s'" "$s"; }
 
@@ -140,6 +152,7 @@ verify() {
 cmd=${1:-}
 [ -n "$cmd" ] || { sed -n '2,15p' "$0"; exit 2; }
 shift
+keep_pc_on
 case $cmd in
   ps) pc_ps "${1:?usage: pc.sh ps '<PowerShell>'}" ;;
   sync) sync_scripts ;;

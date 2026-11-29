@@ -66,8 +66,9 @@ function Get-ServerInfo {
 }
 
 function Test-StreamActive {
-  $ids = (Get-SunshineProcess).Id
-  if (-not $ids) { return $false }
+  # @(...) with ForEach-Object: under StrictMode, '.Id' on an empty result throws.
+  $ids = @(Get-SunshineProcess | ForEach-Object { $_.Id })
+  if ($ids.Count -eq 0) { return $false }
   return [bool](Get-NetUDPEndpoint -LocalPort 47998 -ErrorAction SilentlyContinue |
       Where-Object { $ids -contains $_.OwningProcess })
 }
@@ -127,10 +128,10 @@ function Wait-Healthy([string]$ExpectedExe, [int]$TimeoutSec) {
   $deadline = (Get-Date).AddSeconds($TimeoutSec)
   while ((Get-Date) -lt $deadline) {
     $p = Get-SunshineProcess
-    $ok = $p | Where-Object { $_.Path -and ($_.Path -ieq $ExpectedExe) }
+    $ok = @($p | Where-Object { $_.Path -and ($_.Path -ieq $ExpectedExe) })
     $foreign = $p | Where-Object { $_.Path -and ($_.Path -ine $ExpectedExe) }
     if ($foreign) { Log "WARN unexpected sunshine.exe: $(($foreign | ForEach-Object { $_.Path }) -join ', ')" }
-    if ($ok) {
+    if ($ok.Count -gt 0) {
       $xml = Get-ServerInfo
       if ($xml) {
         $hn = if ($xml -match '<hostname>([^<]*)</hostname>') { $Matches[1] } else { '?' }
