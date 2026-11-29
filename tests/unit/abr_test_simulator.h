@@ -38,6 +38,40 @@ namespace abr_test {
   };
 
   /**
+   * @brief How the encoder's output follows the controller (all off: output is exactly the target).
+   *
+   * Calibrated on the A/B's P4 runs (`noah/bench/results/ab-20261129.md`, session
+   * `20261129-031636-measured`, `abr` arm), see `realistic_encoder()`.
+   */
+  struct encoder_model_t {
+    double overhead = 1.0;  ///< Wire bits per encoder bit times (1 + FEC): RTP and FEC headers, audio.
+    int lag_ticks = 0;  ///< Ticks before a new encoder bitrate shows in the output.
+    double recovery_overshoot = 0.0;  ///< Extra output while lost frames are being recovered (RFI frames are larger).
+    std::int64_t recovery_ms = 0;  ///< How long after an unrecoverable loss the overshoot lasts.
+  };
+
+  /**
+   * @brief The encoder as measured on the gaming PC.
+   *
+   * In the A/B's P4 runs (FEC 10%):
+   * - before the drop, 14 988 kbps of video put 17.2-17.7 Mbps on the wire against 16.5 expected
+   *   (overhead 1.06);
+   * - after a cut, packets per tick fell one tick later;
+   * - while the queue overflowed, the client sent 6-7 RFI requests per tick for 0.8 s, and the
+   *   encoder put out 156-182 packets per tick (16-19 Mbps) against a 15.3 Mbps target, about +20%.
+   *
+   * With `enet_rtt` on and this model, the `noah/main` controller (FEC 10-40%) gives, over 20 seeds:
+   * - P4 excess RTT p95 (bench method) 89 ms [44-91], measured 65 / 99 / 109 ms;
+   * - encoder back to 90% after 4.7 s [2.4-4.7], measured 2.1-5.5 s.
+   * It cuts later (+0.5 s against +0.08-0.17 s) and deeper (lowest 4 499 against 5 722-6 810 kbps).
+   *
+   * @return Model.
+   */
+  inline encoder_model_t realistic_encoder() {
+    return encoder_model_t {1.06, 1, 0.2, 500};
+  }
+
+  /**
    * @brief State of the simulation after one tick.
    */
   struct step_t {
@@ -47,6 +81,8 @@ namespace abr_test {
     double queue_delay_ms;  ///< True queueing delay at the bottleneck.
     std::uint32_t lost;  ///< Packets lost on this tick (reported on the next one).
     int acks = 0;  ///< ENet acknowledgements processed on this tick (`enet_rtt` mode only).
+    std::uint32_t client_rtt_ms = 0;  ///< The client's ENet smoothed RTT after this tick: what the bench records once per second.
+    double path_rtt_ms = 0.0;  ///< RTT a packet sent on this tick sees (propagation, queue, extra delay).
   };
 
   /**
@@ -90,7 +126,15 @@ namespace abr_test {
     const step_t &step() {
       now_ += tick_ms;
 
-      const double wire_kbps = controller.bitrate_kbps() * (100.0 + controller.fec_percentage()) / 100.0;
+      // The encoder applies a new bitrate `lag_ticks` later, and overshoots while recovering lost frames
+      encoder_targets_.push_back(controller.bitrate_kbps());
+      while (encoder_targets_.size() > static_cast<std::size_t>(std::max(0, encoder.lag_ticks)) + 1) {
+        encoder_targets_.pop_front();
+      }
+      double wire_kbps = encoder_targets_.front() * (100.0 + controller.fec_percentage()) / 100.0 * encoder.overhead;
+      if (last_unrecoverable_ >= 0 && now_ - last_unrecoverable_ <= encoder.recovery_ms) {
+        wire_kbps *= 1.0 + encoder.recovery_overshoot;
+      }
       const double capacity = std::max(1.0, link_.capacity_kbps(now_));
       const double bits_in = wire_kbps * tick_ms;
       const double queue_limit = capacity * link_.queue_ms;
@@ -109,6 +153,10 @@ namespace abr_test {
       std::binomial_distribution<std::uint32_t> random_loss {packets, p};
       const auto overflow_packets = static_cast<std::uint32_t>(std::lround(overflow / packet_bits));
       const auto lost = std::min(packets, random_loss(rng_) + overflow_packets);
+      // More loss in a tick than FEC covers: frames are lost and the client asks for recovery
+      if (packets && static_cast<double>(lost) / packets > controller.fec_percentage() / (100.0 + controller.fec_percentage())) {
+        last_unrecoverable_ = now_;
+      }
 
       const double queue_delay = queue_bits_ / capacity;
       const double rtt = link_.base_rtt_ms + queue_delay + link_.extra_delay_ms(now_, rng_);
@@ -164,7 +212,20 @@ namespace abr_test {
       }
       pending_lost_ = lost;
 
-      history.push_back(step_t {now_, input, controller.update(input), queue_delay, lost, acks});
+      // The client pings every 100 ms; the acknowledgement comes back through the bottleneck
+      // queue, and ENet smooths it (integer arithmetic, gain 1/8)
+      const auto client_sample = static_cast<std::uint32_t>(std::lround(std::max(1.0, rtt)));
+      if (client_srtt_ == 0) {
+        client_srtt_ = client_sample;
+        client_rttvar_ = (client_sample + 1) / 2;
+      } else {
+        client_rttvar_ -= (client_rttvar_ + 3) / 4;
+        const auto diff = client_sample >= client_srtt_ ? client_sample - client_srtt_ : client_srtt_ - client_sample;
+        client_rttvar_ += (diff + 3) / 4;
+        client_srtt_ = client_sample >= client_srtt_ ? client_srtt_ + (diff + 7) / 8 : client_srtt_ - (diff + 7) / 8;
+      }
+
+      history.push_back(step_t {now_, input, controller.update(input), queue_delay, lost, acks, client_srtt_, rtt});
       return history.back();
     }
 
@@ -211,6 +272,8 @@ namespace abr_test {
      * one 100 ms report batch.
      */
     bool enet_rtt = false;
+
+    encoder_model_t encoder;  ///< Encoder behavior (default: output exactly the target).
 
   private:
     /**
@@ -293,6 +356,10 @@ namespace abr_test {
     double srtt_ = -1.0;  ///< Smoothed RTT.
     double rttvar_ = 0.0;  ///< RTT variance.
     std::uint32_t pending_lost_ = 0;  ///< Losses waiting to be reported.
+    std::uint32_t client_srtt_ = 0;  ///< Client-side ENet `roundTripTime`.
+    std::deque<int> encoder_targets_;  ///< Recent encoder bitrate targets, for `encoder.lag_ticks`.
+    std::int64_t last_unrecoverable_ = -1;  ///< Last tick with more loss than FEC covers.
+    std::uint32_t client_rttvar_ = 0;  ///< Client-side ENet `roundTripTimeVariance`.
     std::vector<std::pair<double, std::uint32_t>> reports_;  ///< Loss reports in flight and when they arrive (`enet_rtt` mode).
     double served_bits_ = 0.0;  ///< Cumulative bits served by the bottleneck (`enet_rtt` mode).
     std::deque<queued_ping_t> pings_;  ///< Host pings in the bottleneck queue (`enet_rtt` mode).

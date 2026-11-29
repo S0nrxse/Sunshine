@@ -139,6 +139,8 @@ namespace abr {
       input.blocks_unrecoverable + input.rfi_requests + input.idr_requests,
       input.bytes_sent,
       tick_loss >= tuning.loss_tick_threshold,
+      false,
+      wire_,
     });
     while (!samples_.empty() && samples_.front().t <= now - tuning.loss_window_ms) {
       samples_.pop_front();
@@ -147,10 +149,12 @@ namespace abr {
     std::uint64_t sent = 0;
     std::uint64_t lost = 0;
     std::uint64_t bytes = 0;
+    double budget = 0.0;
     for (const auto &sample : samples_) {
       sent += sample.sent;
       lost += sample.lost;
       bytes += sample.bytes;
+      budget += sample.budget;
       signals.events += sample.events;
       signals.lossy_ticks += sample.lossy ? 1 : 0;
     }
@@ -158,6 +162,14 @@ namespace abr {
     const auto denominator = std::max(sent, lost);
     signals.loss_ratio = denominator ? static_cast<double>(lost) / static_cast<double>(denominator) : 0.0;
     signals.sent_kbps = static_cast<double>(bytes) * 8.0 / static_cast<double>(tuning.loss_window_ms);
+
+    // The wire carries more than the budget: packet headers, audio, and while lost frames are
+    // recovered an encoder overshoot (measured: +6% steady, about +20% during RFI). Rates the
+    // controller measures (sent, delivered, capacity) are scaled by this before they become a
+    // budget, so a cut "below capacity" is below capacity on the wire. Never above 1: an encoder
+    // that sends less than its budget (static content) does not raise the targets.
+    const double window_budget_kbps = samples_.empty() ? 0.0 : budget / static_cast<double>(samples_.size());
+    budget_per_sent_ = signals.sent_kbps > 0.0 && window_budget_kbps > 0.0 ? std::clamp(window_budget_kbps / signals.sent_kbps, 0.5, 1.0) : 1.0;
   }
 
   void controller_t::update_rtt(const tick_input_t &input, signals_t &signals) {
@@ -192,7 +204,8 @@ namespace abr {
       }
     }
 
-    while (!rtt_short_.empty() && rtt_short_.front().t <= now - tuning.rtt_short_window_ms) {
+    // The deque keeps the longer of the two windows; each minimum filters by time
+    while (!rtt_short_.empty() && rtt_short_.front().t <= now - std::max({tuning.rtt_short_window_ms, tuning.rtt_sustained_window_ms, tuning.rtt_bottleneck_window_ms})) {
       rtt_short_.pop_front();
     }
     while (!rtt_buckets_.empty() && rtt_buckets_.front().t + 1000 <= now - tuning.rtt_base_window_ms) {
@@ -203,9 +216,19 @@ namespace abr {
       return;
     }
 
-    auto short_min = rtt_short_.front().rtt;
+    auto short_min = rtt_short_.back().rtt;
+    auto sustained_min = rtt_short_.back().rtt;
+    auto bottleneck_min = rtt_short_.back().rtt;
     for (const auto &point : rtt_short_) {
-      short_min = std::min(short_min, point.rtt);
+      if (point.t > now - tuning.rtt_bottleneck_window_ms) {
+        bottleneck_min = std::min(bottleneck_min, point.rtt);
+      }
+      if (point.t > now - tuning.rtt_short_window_ms) {
+        short_min = std::min(short_min, point.rtt);
+      }
+      if (point.t > now - tuning.rtt_sustained_window_ms) {
+        sustained_min = std::min(sustained_min, point.rtt);
+      }
     }
     auto base = rtt_buckets_.front().rtt;
     for (const auto &bucket : rtt_buckets_) {
@@ -215,6 +238,8 @@ namespace abr {
     signals.short_rtt_ms = short_min;
     signals.base_rtt_ms = base;
     signals.queue_delay_ms = short_min > base ? static_cast<double>(short_min - base) : 0.0;
+    signals.sustained_queue_ms = sustained_min > base ? static_cast<double>(sustained_min - base) : 0.0;
+    signals.bottleneck_queue_ms = bottleneck_min > base ? static_cast<double>(bottleneck_min - base) : 0.0;
     const auto latest = input.rtt_valid ? rtt_short_.back().rtt : 0;
     raw_queue_ms_ = latest > base ? static_cast<double>(latest - base) : 0.0;
 
@@ -246,8 +271,19 @@ namespace abr {
     const auto loss = queue_up_ ? signals.loss_ratio : random_loss_;
     const auto lossy_ticks = queue_up_ ? signals.lossy_ticks : random_lossy_ticks_;
 
+    // A `delay` cut needs evidence that the queue is ours:
+    // - sending above a bottleneck rate we already hit (a queue-driven cut set it): the minimum
+    //   over the shorter bottleneck window at the threshold is enough;
+    // - otherwise a standing queue (every sample over the sustained window) that is not
+    //   shrinking. A Wi-Fi delay spike (P3) passes the 200 ms minimum but not the standing
+    //   condition; a probe a few percent over capacity grows the queue slowly, so any growth
+    //   counts.
+    // The immediate `delay_heavy` path below is unchanged.
+    const bool above_bottleneck = bottleneck_rate_ > 0.0 && signals.sent_kbps * budget_per_sent_ > bottleneck_rate_;
+    const bool growing = signals.delay_gradient > 0.0;
     unsigned reasons = reason_none;
-    if (queue >= tuning.delay_threshold_ms) {
+    const bool standing = above_bottleneck ? signals.bottleneck_queue_ms >= tuning.delay_threshold_ms : signals.sustained_queue_ms >= tuning.delay_threshold_ms && growing;
+    if (queue >= tuning.delay_threshold_ms && standing) {
       reasons |= reason_delay;
     }
     if (queue >= tuning.delay_heavy_ms) {
@@ -271,15 +307,9 @@ namespace abr {
     signals.reasons = reasons;
     signals.congested = reasons != reason_none;
 
-    const bool immediate = (reasons & (reason_delay_heavy | reason_loss_severe)) != 0;
-    if (!signals.congested) {
-      congested_since_ = -1;
-    } else if (congested_since_ < 0) {
-      congested_since_ = now;
-    }
-    // Loss conditions already require several lossy ticks; delay conditions must persist for `confirm_ms`
-    const bool loss_reason = (reasons & (reason_loss_heavy | reason_loss_with_delay | reason_loss_only | reason_loss_severe)) != 0;
-    const bool confirmed = signals.congested && (immediate || loss_reason || now - congested_since_ >= tuning.confirm_ms);
+    // Loss conditions require several lossy ticks, and `delay` a queue sustained over its window,
+    // so every congestion reason is confirmed when it is raised
+    const bool confirmed = signals.congested;
 
     signals.clean = !signals.congested && loss < tuning.loss_clean && queue < tuning.delay_clean_ms;
     if (!signals.clean) {
@@ -296,6 +326,13 @@ namespace abr {
     // and stop cutting once cuts have not reduced it: FEC handles that loss instead.
     const bool loss_only = reasons == reason_loss_only;
     if (confirmed && !(loss_only && loss_only_cuts_ >= tuning.loss_only_cut_limit)) {
+      // A loss-only cut is a hedge, not a congestion response: it keeps the steady spacing
+      if (loss_only) {
+        const auto last_change = std::max(last_decrease_, last_increase_);
+        if (last_change >= 0 && now - last_change < tuning.steady_change_interval_ms) {
+          return action_e::hold;
+        }
+      }
       const auto hold = std::max<std::int64_t>(tuning.decrease_hold_ms, input.rtt_valid ? input.srtt_ms + 200 : 0);
       if (last_decrease_ >= 0 && now - last_decrease_ < hold) {
         return action_e::hold;
@@ -310,6 +347,8 @@ namespace abr {
 
       double target;
       if (loss_only) {
+        // Come back to this budget in one step once the loss is gone (no queue: not a capacity limit)
+        loss_only_restore_ = std::max(loss_only_restore_, wire_);
         target = wire_ * tuning.beta_loss_only;
         if (last_decrease_ >= 0 && loss >= loss_at_decrease_ * tuning.loss_only_improvement) {
           ++loss_only_cuts_;
@@ -329,29 +368,44 @@ namespace abr {
         }
         target = wire_ * std::max(factor, tuning.beta_min);
 
+        // The first heavy cut of an episode goes below the delivered rate in one step, so the
+        // queue that built before it drains instead of waiting for a second cut
+        const bool first_cut = last_decrease_ < 0 || now - last_decrease_ >= tuning.drain_window_ms;
+        if ((reasons & reason_delay_heavy) && first_cut && signals.sent_kbps > 0.0) {
+          target = std::min(target, tuning.beta_heavy_first * signals.sent_kbps * (1.0 - loss) * budget_per_sent_);
+        }
+
         // With loss and queueing, the path delivers about sent * (1 - loss): go below that so the queue drains
         if ((reasons & (reason_loss_heavy | reason_loss_with_delay | reason_loss_severe)) && signals.sent_kbps > 0.0) {
-          target = std::min(target, tuning.delivered_margin * signals.sent_kbps * (1.0 - loss));
+          target = std::min(target, tuning.delivered_margin * signals.sent_kbps * (1.0 - loss) * budget_per_sent_);
         }
         // A growing queue tells the bottleneck capacity; go below it so the queue drains
         if (signals.delay_gradient >= tuning.gradient_min && signals.sent_kbps > 0.0) {
           signals.capacity_kbps = signals.sent_kbps / (1.0 + signals.delay_gradient);
-          target = std::min(target, tuning.beta_drain * signals.capacity_kbps);
+          target = std::min(target, tuning.beta_drain * signals.capacity_kbps * budget_per_sent_);
         }
         target = std::max(target, wire_ * tuning.beta_min);
         loss_only_cuts_ = 0;
+        loss_only_restore_ = 0.0;
       }
 
-      // Probe more slowly when congestion keeps recurring at the same rate (a stable bottleneck)
-      if (previous_congestion_rate_ > 0.0 && std::abs(wire_ - previous_congestion_rate_) <= tuning.same_rate_tolerance * previous_congestion_rate_) {
-        probe_interval_ = std::min(std::max(probe_interval_, tuning.probe_interval_ms) * 2, tuning.probe_interval_max_ms);
-      } else {
-        probe_interval_ = tuning.probe_interval_ms;
-      }
-      previous_congestion_rate_ = wire_;
+      // Loss without queueing says nothing about capacity: only congestion cuts set the rates
+      if (!loss_only) {
+        // Probe more slowly when congestion keeps recurring at the same rate (a stable bottleneck)
+        if (previous_congestion_rate_ > 0.0 && std::abs(wire_ - previous_congestion_rate_) <= tuning.same_rate_tolerance * previous_congestion_rate_) {
+          probe_interval_ = std::min(std::max(probe_interval_, tuning.probe_interval_ms) * 2, tuning.probe_interval_max_ms);
+        } else {
+          probe_interval_ = tuning.probe_interval_ms;
+        }
+        previous_congestion_rate_ = wire_;
 
-      congestion_rate_ = signals.capacity_kbps > 0.0 ? std::min(wire_, signals.capacity_kbps) : wire_;
-      congestion_time_ = now;
+        congestion_rate_ = signals.capacity_kbps > 0.0 ? std::min(wire_, signals.capacity_kbps * budget_per_sent_) : wire_;
+        if (reasons & (reason_delay | reason_delay_heavy | reason_loss_with_delay)) {
+          bottleneck_rate_ = congestion_rate_;
+          bottleneck_time_ = now;
+        }
+        congestion_time_ = now;
+      }
       wire_ = std::max(wire_min_, std::min(target, wire_));
       last_decrease_ = now;
       last_dirty_ = now;
@@ -364,12 +418,31 @@ namespace abr {
     if (congestion_rate_ > 0.0 && now - congestion_time_ > tuning.congestion_memory_ms) {
       congestion_rate_ = 0.0;
     }
+    if (bottleneck_rate_ > 0.0 && now - bottleneck_time_ > tuning.congestion_memory_ms) {
+      bottleneck_rate_ = 0.0;
+    }
 
     if (!signals.clean || wire_ >= wire_max_ || now - last_dirty_ < tuning.clean_hold_ms) {
       return action_e::hold;
     }
     if (last_increase_ >= 0 && now - last_increase_ < tuning.increase_interval_ms) {
       return action_e::hold;
+    }
+    // Near a known congestion rate (steady conditions), probes and the return after loss-only
+    // cuts come at most once per `steady_change_interval_ms` after any change. Once the probe
+    // finds the old rate gone, it is forgotten and the fast ramp keeps its own spacing.
+    const auto last_change = std::max(last_decrease_, last_increase_);
+    const bool steady_wait = last_change >= 0 && now - last_change < tuning.steady_change_interval_ms;
+
+    // After loss-only cuts, return to the budget before them in one step
+    if (loss_only_restore_ > wire_) {
+      if (steady_wait) {
+        return action_e::hold;
+      }
+      wire_ = std::min(loss_only_restore_, wire_max_);
+      loss_only_restore_ = 0.0;
+      last_increase_ = now;
+      return action_e::increase;
     }
 
     const double step_fraction = std::min(tuning.increase_step * std::pow(tuning.increase_accel, increase_streak_), tuning.increase_step_max);
@@ -378,6 +451,8 @@ namespace abr {
     if (congestion_rate_ > 0.0) {
       const double zone = std::min(wire_max_, tuning.probe_zone * congestion_rate_);
       if (wire_ < zone) {
+        // The one step back toward a known rate after a congestion cut keeps the clean hold only:
+        // waiting longer here is what P4 recovery pays when capacity returns right after a cut
         // Return to the probe zone in one step when it is within the largest step
         wire_ = std::min(wire_ + std::max(step, std::min(zone - wire_, wire_max_ * tuning.increase_step_max)), zone);
         ++increase_streak_;
@@ -388,25 +463,33 @@ namespace abr {
       // Above the old congestion rate with no queue building: the path has more capacity now.
       // A small overshoot builds the queue slowly, so require it to stay nearly empty.
       const auto interval = std::max(probe_interval_, tuning.probe_interval_ms);
+      // Steps are sized for the spacing they really get, so probing keeps its average rate
+      const auto step_interval = std::max(interval, tuning.steady_change_interval_ms);
       if (wire_ >= congestion_rate_) {
         if (queue >= tuning.probe_clean_ms) {
           probe_dirty_ = true;
         }
         if (!probe_dirty_ && now - last_increase_ >= tuning.probe_confirm_ms) {
           congestion_rate_ = 0.0;
+          // Near a bottleneck a queue-driven cut found recently, restart the fast ramp with
+          // smaller steps: if the old rate was an underestimate, the first steps would otherwise
+          // overshoot the bottleneck far enough to build a large queue before the next cut
+          if (bottleneck_rate_ > 0.0) {
+            increase_streak_ = tuning.bottleneck_restart_streak;
+          }
           return action_e::hold;
         }
-        if (now - last_increase_ < interval) {
+        if (now - last_increase_ < interval || steady_wait) {
           return action_e::hold;
         }
         // Some queueing but no congestion: keep probing slowly from here
-        congestion_rate_ = wire_ + tuning.probe_step * wire_max_ * static_cast<double>(interval) / static_cast<double>(tuning.probe_interval_ms);
-      } else if (last_increase_ >= 0 && now - last_increase_ < interval) {
+        congestion_rate_ = wire_ + tuning.probe_step * wire_max_ * static_cast<double>(step_interval) / static_cast<double>(tuning.probe_interval_ms);
+      } else if ((last_increase_ >= 0 && now - last_increase_ < interval) || steady_wait) {
         return action_e::hold;
       }
 
       // Probe at a constant average rate: a longer interval gets a larger step
-      const double probe = tuning.probe_step * wire_max_ * static_cast<double>(interval) / static_cast<double>(tuning.probe_interval_ms);
+      const double probe = tuning.probe_step * wire_max_ * static_cast<double>(step_interval) / static_cast<double>(tuning.probe_interval_ms);
       wire_ = std::min(wire_ + probe, wire_max_);
       last_increase_ = now;
       probe_dirty_ = false;

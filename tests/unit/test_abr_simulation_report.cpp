@@ -5,6 +5,10 @@
  * Disabled by default: it asserts nothing and only reports. Run it with
  * `test_sunshine --gtest_also_run_disabled_tests --gtest_filter='DISABLED_AbrSimulationReport.*'`;
  * the table is written to `abr-simulation-report.txt` in the working directory.
+ *
+ * Every scenario runs for both FEC settings: fixed at the configured 20% (the default since
+ * tuning round 2) and adaptive 10-40% (the earlier suggested values). Scenarios with randomness
+ * run over 20 seeds and report the median and the worst seed.
  */
 
 // test includes
@@ -13,10 +17,13 @@
 
 // standard includes
 #include <algorithm>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <random>
+#include <string>
 #include <vector>
 
 // local includes
@@ -30,6 +37,7 @@ using abr_test::simulator_t;
 namespace {
 
   constexpr int ceiling_kbps = 14988;  ///< Encoder ceiling used by `owner_params()`.
+  constexpr unsigned seeds = 20;  ///< Seeds per random scenario.
 
   /**
    * @brief Append a line to `abr-simulation-report.txt` in the working directory.
@@ -53,270 +61,141 @@ namespace {
   }
 
   /**
-   * @brief Summary of one steady-state run.
+   * @brief Percentile with linear interpolation, as the bench's `analyze.pct()`.
+   *
+   * @param v Values.
+   * @param p Percentile, 0-100.
+   * @return Value, or NaN for an empty sample.
    */
-  struct steady_t {
-    double changes_per_s;  ///< Encoder bitrate changes per second in the window.
-    int min_bitrate;  ///< Lowest encoder bitrate in the window.
-    double mean_bitrate;  ///< Mean encoder bitrate in the window.
-    double mean_fec;  ///< Mean FEC percentage in the window.
-    int fec_changes;  ///< FEC changes in the window.
-    int final_fec;  ///< FEC percentage at the end.
+  double pct(std::vector<double> v, double p) {
+    if (v.empty()) {
+      return std::nan("");
+    }
+    std::sort(v.begin(), v.end());
+    const double k = static_cast<double>(v.size() - 1) * p / 100.0;
+    const auto lo = static_cast<std::size_t>(std::floor(k));
+    const auto hi = static_cast<std::size_t>(std::ceil(k));
+    return v[lo] + (v[hi] - v[lo]) * (k - static_cast<double>(lo));
+  }
+
+  /**
+   * @brief Controller parameters for one FEC setting.
+   *
+   * @param adaptive Adaptive FEC 10-40% instead of fixed 20%.
+   * @return Parameters.
+   */
+  abr::params_t params_for(bool adaptive) {
+    return adaptive ? owner_params(10, 40) : owner_params(20, 20);
+  }
+
+  /**
+   * @brief Encoder bitrate changes in a window, and the most in any 2 s (the GOALS stability metric).
+   */
+  struct changes_t {
+    double per_s;  ///< Changes per second.
+    int max_in_2s;  ///< Most changes in any 2 s.
   };
 
   /**
-   * @brief Summarize a run between two times.
+   * @brief Count bitrate changes.
    *
    * @param sim Finished simulation.
    * @param from Window start.
    * @param to Window end.
-   * @return Summary.
+   * @return Changes.
    */
-  steady_t summarize(const simulator_t &sim, std::int64_t from, std::int64_t to) {
-    steady_t out {0.0, ceiling_kbps, 0.0, 0.0, 0, 0};
-    int n = 0;
-    for (const auto &step : sim.history) {
-      if (step.t < from || step.t >= to) {
-        continue;
-      }
-      out.min_bitrate = std::min(out.min_bitrate, step.decision.bitrate_kbps);
-      out.mean_bitrate += step.decision.bitrate_kbps;
-      out.mean_fec += step.decision.fec_percentage;
-      out.fec_changes += step.decision.fec_changed ? 1 : 0;
-      ++n;
-    }
-    out.mean_bitrate /= std::max(n, 1);
-    out.mean_fec /= std::max(n, 1);
-    out.changes_per_s = sim.bitrate_changes(from, to) * 1000.0 / static_cast<double>(to - from);
-    out.final_fec = sim.history.back().decision.fec_percentage;
-    return out;
-  }
-
-  /**
-   * @brief Print one steady-state row.
-   *
-   * @param name Scenario name.
-   * @param s Summary.
-   */
-  void print_steady(const char *name, const steady_t &s) {
-    say("%-28s changes/s %.2f  min %5d kbps (%3.0f%%)  mean %5.0f kbps  FEC mean %4.1f%%  final %2d%%  FEC changes %d\n", name, s.changes_per_s, s.min_bitrate, 100.0 * s.min_bitrate / ceiling_kbps, s.mean_bitrate, s.mean_fec, s.final_fec, s.fec_changes);
-  }
-
-  /**
-   * @brief Percentile of a sample (nearest rank).
-   *
-   * @param v Values (sorted in place).
-   * @param p Fraction.
-   * @return Value.
-   */
-  double percentile(std::vector<double> v, double p) {
-    std::sort(v.begin(), v.end());
-    return v.empty() ? 0.0 : v[std::min(v.size() - 1, static_cast<std::size_t>(p * static_cast<double>(v.size())))];
-  }
-
-}  // namespace
-
-TEST(DISABLED_AbrSimulationReport, SteadyProfiles) {
-  {
-    // P2-like (SteadyBurstLossDoesNotOscillate)
-    link_t link;
-    link.capacity_kbps = [](std::int64_t) {
-      return 40'000.0;
-    };
-    link.queue_ms = 100.0;
-    auto ge = std::make_shared<gilbert_elliott_t>(gilbert_elliott_t {0.02, 0.4, 0.2});
-    link.random_loss = [ge](std::int64_t, std::mt19937 &rng) {
-      return ge->next(rng);
-    };
-    link.extra_delay_ms = [](std::int64_t, std::mt19937 &rng) {
-      std::uniform_real_distribution<double> u {0.0, 1.0};
-      return std::abs(std::normal_distribution<double> {0.0, 3.0}(rng)) + (u(rng) < 0.02 ? 12.0 : 0.0);
-    };
-    simulator_t sim {owner_params(), link, 7};
-    sim.run(90'000);
-    print_steady("P2-like (10-90 s)", summarize(sim, 10'000, 90'000));
-  }
-  {
-    // P3-like (WifiDelaySpikesDoNotCollapseBitrate)
-    link_t link;
-    link.capacity_kbps = [](std::int64_t) {
-      return 30'000.0;
-    };
-    link.queue_ms = 100.0;
-    auto ge = std::make_shared<gilbert_elliott_t>(gilbert_elliott_t {0.03, 0.3, 0.35});
-    link.random_loss = [ge](std::int64_t, std::mt19937 &rng) {
-      return ge->next(rng);
-    };
-    link.extra_delay_ms = [](std::int64_t, std::mt19937 &rng) {
-      std::uniform_real_distribution<double> u {0.0, 1.0};
-      return u(rng) < 0.2 ? 50.0 + 60.0 * u(rng) : std::abs(std::normal_distribution<double> {0.0, 3.0}(rng));
-    };
-    simulator_t sim {owner_params(), link, 11};
-    sim.run(90'000);
-    print_steady("P3-like (10-90 s)", summarize(sim, 10'000, 90'000));
-  }
-  {
-    // Fixed 12 Mbps bottleneck (StableBottleneckSettlesWithoutFastOscillation)
-    link_t link;
-    link.capacity_kbps = [](std::int64_t) {
-      return 12'000.0;
-    };
-    link.queue_ms = 100.0;
-    simulator_t sim {owner_params(), link, 5};
-    sim.run(120'000);
-    print_steady("Stable 12 Mbps (30-120 s)", summarize(sim, 30'000, 120'000));
-  }
-}
-
-TEST(DISABLED_AbrSimulationReport, SteadyProfilesOverSeeds) {
-  // The single-seed rows above swing with one chance event (two delay spikes in a row);
-  // the distribution over seeds is what a change must not worsen
-  for (const bool p3 : {false, true}) {
-    std::vector<double> mins;
-    std::vector<double> means;
-    std::vector<double> rates;
-    std::vector<double> fecs;
-    for (unsigned seed = 1; seed <= 20; ++seed) {
-      link_t link;
-      link.capacity_kbps = [p3](std::int64_t) {
-        return p3 ? 30'000.0 : 40'000.0;
-      };
-      link.queue_ms = 100.0;
-      auto ge = std::make_shared<gilbert_elliott_t>(p3 ? gilbert_elliott_t {0.03, 0.3, 0.35} : gilbert_elliott_t {0.02, 0.4, 0.2});
-      link.random_loss = [ge](std::int64_t, std::mt19937 &rng) {
-        return ge->next(rng);
-      };
-      if (p3) {
-        link.extra_delay_ms = [](std::int64_t, std::mt19937 &rng) {
-          std::uniform_real_distribution<double> u {0.0, 1.0};
-          return u(rng) < 0.2 ? 50.0 + 60.0 * u(rng) : std::abs(std::normal_distribution<double> {0.0, 3.0}(rng));
-        };
-      } else {
-        link.extra_delay_ms = [](std::int64_t, std::mt19937 &rng) {
-          std::uniform_real_distribution<double> u {0.0, 1.0};
-          return std::abs(std::normal_distribution<double> {0.0, 3.0}(rng)) + (u(rng) < 0.02 ? 12.0 : 0.0);
-        };
-      }
-      simulator_t sim {owner_params(), link, seed};
-      sim.run(90'000);
-      const auto s = summarize(sim, 10'000, 90'000);
-      mins.push_back(s.min_bitrate);
-      means.push_back(s.mean_bitrate);
-      rates.push_back(s.changes_per_s);
-      fecs.push_back(s.mean_fec);
-    }
-    say("%s x20 seeds: changes/s median %.2f max %.2f; min bitrate median %.0f worst %.0f kbps; mean bitrate median %.0f kbps; FEC mean median %.1f%%\n", p3 ? "P3-like" : "P2-like", percentile(rates, 0.5), percentile(rates, 1.0), percentile(mins, 0.5), percentile(mins, 0.0), percentile(means, 0.5), percentile(fecs, 0.5));
-  }
-}
-
-TEST(DISABLED_AbrSimulationReport, FecReaction) {
-  for (const double loss : {0.03, 0.12}) {
-    link_t link;
-    link.random_loss = [loss](std::int64_t t, std::mt19937 &) {
-      return t > 10'000 ? loss : 0.0;
-    };
-    simulator_t sim {owner_params(), link, 5};
-    sim.run(25'000);
-    const auto up = sim.first_time(10'000, [](const auto &s) {
-      return s.decision.fec_percentage > 10;
-    });
-    say("Random loss %2.0f%% from 10 s: FEC up after %lld ms, FEC at 25 s %d%%\n", loss * 100, static_cast<long long>(up - 10'000), sim.history.back().decision.fec_percentage);
-  }
-  {
-    // A single 200 ms burst of 20% loss: how long FEC stays raised
-    link_t link;
-    link.random_loss = [](std::int64_t t, std::mt19937 &) {
-      return (t > 10'000 && t <= 10'200) ? 0.2 : 0.0;
-    };
-    simulator_t sim {owner_params(), link, 5};
-    sim.run(60'000);
-    const auto up = sim.first_time(10'000, [](const auto &s) {
-      return s.decision.fec_percentage > 10;
-    });
-    const auto back = sim.first_time(10'300, [](const auto &s) {
-      return s.decision.fec_percentage == 10;
-    });
-    int peak = 0;
+  changes_t count_changes(const simulator_t &sim, std::int64_t from, std::int64_t to) {
+    std::vector<std::int64_t> times;
     for (const auto &s : sim.history) {
-      peak = std::max(peak, s.decision.fec_percentage);
-    }
-    say("200 ms burst of 20%% loss: FEC up after %lld ms to %d%%, back at 10%% %.1f s after the burst\n", static_cast<long long>(up - 10'000), peak, (back - 10'200) / 1000.0);
-  }
-}
-
-TEST(DISABLED_AbrSimulationReport, CapacityDrops) {
-  // P4: 60 -> 12 Mbps at t = 30 s, 150 ms queue, 5 seeds x 13 drop lengths
-  std::vector<double> first_cut;
-  std::vector<double> queue_p95;
-  std::vector<double> video_recovery;
-  std::vector<double> wire_recovery;
-  int never = 0;
-  int fec_raised = 0;
-  for (unsigned seed = 1; seed <= 5; ++seed) {
-    for (int len_s = 2; len_s <= 26; len_s += 2) {
-      const std::int64_t end = 30'000 + len_s * 1000;
-      link_t link;
-      link.capacity_kbps = [end](std::int64_t t) {
-        return (t >= 30'000 && t < end) ? 12'000.0 : 60'000.0;
-      };
-      link.random_loss = [](std::int64_t, std::mt19937 &) {
-        return 0.001;
-      };
-      link.extra_delay_ms = [](std::int64_t, std::mt19937 &rng) {
-        return std::abs(std::normal_distribution<double> {0.0, 2.0}(rng));
-      };
-      simulator_t sim {owner_params(), link, seed};
-      sim.run(end + 20'000);
-
-      const auto cut = sim.first_time(30'000, [](const auto &s) {
-        return s.decision.action == abr::action_e::decrease;
-      });
-      first_cut.push_back(cut < 0 ? -1.0 : static_cast<double>(cut - 30'000));
-      std::vector<double> q;
-      for (const auto &s : sim.history) {
-        if (s.t >= 30'000 && s.t < end) {
-          q.push_back(s.queue_delay_ms);
-        }
-        fec_raised += (s.t >= 30'000 && s.decision.fec_changed && s.decision.fec_percentage > 10) ? 1 : 0;
+      if (s.t >= from && s.t < to && s.decision.bitrate_changed) {
+        times.push_back(s.t);
       }
-      queue_p95.push_back(percentile(q, 0.95));
-      const auto video = sim.first_time(end, [](const auto &s) {
-        return s.decision.bitrate_kbps >= 0.9 * ceiling_kbps;
-      });
-      const auto wire = sim.first_time(end, [&](const auto &s) {
-        return s.decision.wire_budget_kbps >= 0.9 * sim.controller.wire_max_kbps();
-      });
-      if (video < 0) {
-        ++never;
-      } else {
-        video_recovery.push_back(static_cast<double>(video - end));
-      }
-      wire_recovery.push_back(wire < 0 ? 1e9 : static_cast<double>(wire - end));
     }
+    int most = 0;
+    for (std::size_t i = 0; i < times.size(); ++i) {
+      int n = 0;
+      for (std::size_t j = i; j < times.size() && times[j] < times[i] + 2000; ++j) {
+        ++n;
+      }
+      most = std::max(most, n);
+    }
+    return {static_cast<double>(times.size()) * 1000.0 / static_cast<double>(to - from), most};
   }
-  say(
-    "P4 x%zu: first cut median %.0f ms max %.0f; queue p95 median %.0f ms max %.0f; "
-    "video >= 90%% median %.1f s max %.1f s (never %d); wire >= 90%% median %.1f s max %.1f s; FEC raises after the drop %d\n",
-    first_cut.size(),
-    percentile(first_cut, 0.5),
-    percentile(first_cut, 1.0),
-    percentile(queue_p95, 0.5),
-    percentile(queue_p95, 1.0),
-    percentile(video_recovery, 0.5) / 1000.0,
-    percentile(video_recovery, 1.0) / 1000.0,
-    never,
-    percentile(wire_recovery, 0.5) / 1000.0,
-    percentile(wire_recovery, 1.0) / 1000.0,
-    fec_raised
-  );
-}
 
-TEST(DISABLED_AbrSimulationReport, S4WithEnetAcks) {
-  // The S4 smoke profile with Sunshine's RTT path (QueueDrainWithBunchedAcksKeepsBaseRttAndRecovers)
-  for (unsigned seed = 1; seed <= 5; ++seed) {
+  /**
+   * @brief Samples of one metric over seeds.
+   */
+  struct series_t {
+    std::vector<double> v;  ///< Values.
+
+    /**
+     * @brief Median.
+     *
+     * @return Value.
+     */
+    double median() const {
+      return pct(v, 50);
+    }
+
+    /**
+     * @brief Largest value.
+     *
+     * @return Value.
+     */
+    double max() const {
+      return pct(v, 100);
+    }
+
+    /**
+     * @brief Smallest value.
+     *
+     * @return Value.
+     */
+    double min() const {
+      return pct(v, 0);
+    }
+  };
+
+  /**
+   * @brief Wi-Fi-like steady profile of the simulator (P2-like or P3-like).
+   *
+   * @param p3 P3-like instead of P2-like.
+   * @return Link.
+   */
+  link_t wifi_link(bool p3) {
     link_t link;
-    link.capacity_kbps = [](std::int64_t t) {
-      return (t >= 30'000 && t < 50'000) ? 2'000.0 : 60'000.0;
+    link.capacity_kbps = [p3](std::int64_t) {
+      return p3 ? 30'000.0 : 40'000.0;
+    };
+    link.queue_ms = 100.0;
+    auto ge = std::make_shared<gilbert_elliott_t>(p3 ? gilbert_elliott_t {0.03, 0.3, 0.35} : gilbert_elliott_t {0.02, 0.4, 0.2});
+    link.random_loss = [ge](std::int64_t, std::mt19937 &rng) {
+      return ge->next(rng);
+    };
+    if (p3) {
+      link.extra_delay_ms = [](std::int64_t, std::mt19937 &rng) {
+        std::uniform_real_distribution<double> u {0.0, 1.0};
+        return u(rng) < 0.2 ? 50.0 + 60.0 * u(rng) : std::abs(std::normal_distribution<double> {0.0, 3.0}(rng));
+      };
+    } else {
+      link.extra_delay_ms = [](std::int64_t, std::mt19937 &rng) {
+        std::uniform_real_distribution<double> u {0.0, 1.0};
+        return std::abs(std::normal_distribution<double> {0.0, 3.0}(rng)) + (u(rng) < 0.02 ? 12.0 : 0.0);
+      };
+    }
+    return link;
+  }
+
+  /**
+   * @brief GOALS P4 link: 60 -> 12 Mbps from 30 s until `end`, 150 ms queue, 2 ms jitter, 0.1% loss.
+   *
+   * @param end End of the drop.
+   * @return Link.
+   */
+  link_t p4_link(std::int64_t end) {
+    link_t link;
+    link.capacity_kbps = [end](std::int64_t t) {
+      return (t >= 30'000 && t < end) ? 12'000.0 : 60'000.0;
     };
     link.random_loss = [](std::int64_t, std::mt19937 &) {
       return 0.001;
@@ -324,21 +203,255 @@ TEST(DISABLED_AbrSimulationReport, S4WithEnetAcks) {
     link.extra_delay_ms = [](std::int64_t, std::mt19937 &rng) {
       return std::abs(std::normal_distribution<double> {0.0, 2.0}(rng));
     };
-    simulator_t sim {owner_params(), link, seed};
-    sim.enet_rtt = true;
-    sim.run(80'000);
-    const auto video = sim.first_time(50'000, [](const auto &s) {
-      return s.decision.bitrate_kbps >= 0.9 * ceiling_kbps;
-    });
-    const auto wire = sim.first_time(50'000, [&](const auto &s) {
-      return s.decision.wire_budget_kbps >= 0.9 * sim.controller.wire_max_kbps();
-    });
-    int peak_fec = 0;
-    for (const auto &s : sim.history) {
-      if (s.t >= 30'000) {
-        peak_fec = std::max(peak_fec, s.decision.fec_percentage);
+    return link;
+  }
+
+  /**
+   * @brief Steady profile summary over seeds.
+   *
+   * @param name Row name.
+   * @param adaptive FEC setting.
+   * @param make Link factory.
+   * @param from Window start.
+   * @param to Run length and window end.
+   */
+  void steady_row(const char *name, bool adaptive, const std::function<link_t()> &make, std::int64_t from, std::int64_t to) {
+    series_t rate, most, mins, means, fec, cuts;
+    for (unsigned seed = 1; seed <= seeds; ++seed) {
+      simulator_t sim {params_for(adaptive), make(), seed};
+      sim.run(to);
+      const auto c = count_changes(sim, from, to);
+      rate.v.push_back(c.per_s);
+      most.v.push_back(c.max_in_2s);
+      double lo = ceiling_kbps;
+      double sum = 0;
+      double fsum = 0;
+      int n = 0;
+      int d = 0;
+      for (const auto &s : sim.history) {
+        if (s.t < from || s.t >= to) {
+          continue;
+        }
+        lo = std::min<double>(lo, s.decision.bitrate_kbps);
+        sum += s.decision.bitrate_kbps;
+        fsum += s.decision.fec_percentage;
+        d += s.decision.action == abr::action_e::decrease ? 1 : 0;
+        ++n;
+      }
+      mins.v.push_back(lo);
+      means.v.push_back(sum / n);
+      fec.v.push_back(fsum / n);
+      cuts.v.push_back(d);
+    }
+    say("| %s | %s | %.2f (%.2f) | %.0f (%.0f) | %.0f | %.0f (%.0f) | %.0f%% (%.0f%%) | %.1f |\n", name, adaptive ? "10-40" : "20", rate.median(), rate.max(), most.median(), most.max(), cuts.median(), mins.median(), mins.min(), 100.0 * means.median() / ceiling_kbps, 100.0 * means.min() / ceiling_kbps, fec.median());
+  }
+
+}  // namespace
+
+TEST(DISABLED_AbrSimulationReport, SteadyProfiles) {
+  say("## Steady profiles, 20 seeds: median (worst)\n\n");
+  say("| Scenario | FEC | changes/s | max changes in 2 s | decreases | min bitrate kbps | mean bitrate | FEC mean %% |\n");
+  say("| --- | --- | --- | --- | --- | --- | --- | --- |\n");
+  for (const bool adaptive : {false, true}) {
+    steady_row("P2-like, 10-90 s", adaptive, [] {
+      return wifi_link(false);
+    },
+               10'000,
+               90'000);
+    steady_row("P3-like, 10-90 s", adaptive, [] {
+      return wifi_link(true);
+    },
+               10'000,
+               90'000);
+    steady_row("P1-like (60 Mbps, 0.1% loss, 2 ms jitter), 10-90 s", adaptive, [] {
+      link_t link;
+      link.capacity_kbps = [](std::int64_t) {
+        return 60'000.0;
+      };
+      link.random_loss = [](std::int64_t, std::mt19937 &) {
+        return 0.001;
+      };
+      link.extra_delay_ms = [](std::int64_t, std::mt19937 &rng) {
+        return std::abs(std::normal_distribution<double> {0.0, 2.0}(rng));
+      };
+      return link;
+    },
+               10'000,
+               90'000);
+    steady_row("Stable 12 Mbps bottleneck, 30-120 s", adaptive, [] {
+      link_t link;
+      link.capacity_kbps = [](std::int64_t) {
+        return 12'000.0;
+      };
+      link.queue_ms = 100.0;
+      return link;
+    },
+               30'000,
+               120'000);
+    steady_row("P5-like (10/40 Mbps every 10 s, 100 ms queue), 10-90 s", adaptive, [] {
+      link_t link;
+      link.capacity_kbps = [](std::int64_t t) {
+        return (t / 10'000) % 2 ? 40'000.0 : 10'000.0;
+      };
+      link.queue_ms = 100.0;
+      return link;
+    },
+               10'000,
+               90'000);
+  }
+  say("\n");
+}
+
+TEST(DISABLED_AbrSimulationReport, P4) {
+  say("## P4 (60 -> 12 Mbps for 20 s at 30 s, 150 ms queue), 20 seeds: median (worst)\n\n");
+  say("Calibrated: Sunshine's RTT path (`enet_rtt`) and the measured encoder (`realistic_encoder()`). Ideal: exact RTT samples, output = target.\n\n");
+  say("| Model | FEC | first cut ms | excess RTT p95 during the drop, bench method ms | per-packet excess RTT p95 ms | encoder >= 13.85 Mbps for 3 s, s after capacity returns | encoder >= 90%% of B_max, s | wire >= 90%% of W_max, s | lowest bitrate kbps |\n");
+  say("| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
+  for (const bool calibrated : {true, false}) {
+    for (const bool adaptive : {false, true}) {
+      series_t cut, bench, packet, rec_p1, rec_bmax, rec_wire, lowest;
+      for (unsigned seed = 1; seed <= seeds; ++seed) {
+        simulator_t sim {params_for(adaptive), p4_link(50'000), seed};
+        if (calibrated) {
+          sim.enet_rtt = true;
+          sim.encoder = abr_test::realistic_encoder();
+        }
+        sim.run(70'000);
+        const auto first = sim.first_time(30'000, [](const auto &s) {
+          return s.decision.action == abr::action_e::decrease;
+        });
+        cut.v.push_back(first < 0 ? std::nan("") : static_cast<double>(first - 30'000));
+        // Bench: the client's ENet RTT sampled once per second, seconds 31-50, minus the 30 ms path
+        std::vector<double> per_second;
+        std::vector<double> per_packet;
+        double low = ceiling_kbps;
+        for (const auto &s : sim.history) {
+          if (s.t > 30'000 && s.t <= 50'000 && s.t % 1000 == 0) {
+            per_second.push_back(static_cast<double>(s.client_rtt_ms) - 30.0);
+          }
+          if (s.t > 30'000 && s.t <= 50'000) {
+            per_packet.push_back(s.path_rtt_ms - 30.0);
+            low = std::min<double>(low, s.decision.bitrate_kbps);
+          }
+        }
+        bench.v.push_back(pct(per_second, 95));
+        packet.v.push_back(pct(per_packet, 95));
+        lowest.v.push_back(low);
+        // The bench's recovery: delivered video >= 90% of base P1 video (13.85 Mbps) for 3 s in a row
+        std::int64_t p1 = -1;
+        for (const auto &s : sim.history) {
+          if (s.t <= 50'000) {
+            continue;
+          }
+          bool held = true;
+          for (const auto &u : sim.history) {
+            if (u.t >= s.t && u.t < s.t + 3000 && u.decision.bitrate_kbps < 13'850) {
+              held = false;
+              break;
+            }
+          }
+          if (held) {
+            p1 = s.t;
+            break;
+          }
+        }
+        rec_p1.v.push_back(p1 < 0 ? 1e9 : (p1 - 50'000) / 1000.0);
+        const auto bmax = sim.first_time(50'000, [](const auto &s) {
+          return s.decision.bitrate_kbps >= 0.9 * ceiling_kbps;
+        });
+        rec_bmax.v.push_back(bmax < 0 ? 1e9 : (bmax - 50'000) / 1000.0);
+        const auto wire = sim.first_time(50'000, [&](const auto &s) {
+          return s.decision.wire_budget_kbps >= 0.9 * sim.controller.wire_max_kbps();
+        });
+        rec_wire.v.push_back(wire < 0 ? 1e9 : (wire - 50'000) / 1000.0);
+      }
+      say("| %s | %s | %.0f (%.0f) | %.1f (%.1f) | %.1f (%.1f) | %.1f (%.1f) | %.1f (%.1f) | %.1f (%.1f) | %.0f (%.0f) |\n", calibrated ? "calibrated" : "ideal", adaptive ? "10-40" : "20", cut.median(), cut.max(), bench.median(), bench.max(), packet.median(), packet.max(), rec_p1.median(), rec_p1.max(), rec_bmax.median(), rec_bmax.max(), rec_wire.median(), rec_wire.max(), lowest.median(), lowest.min());
+    }
+  }
+  say("\n");
+
+  // The ABR agent's earlier 65-run sweep: 5 seeds x 13 drop lengths
+  say("## P4 sweep, 5 seeds x drops of 2-26 s: median (max)\n\n");
+  say("| FEC | first cut ms | queue p95 during the drop ms | encoder >= 90%% of B_max, s | wire >= 90%% of W_max, s |\n");
+  say("| --- | --- | --- | --- | --- |\n");
+  for (const bool adaptive : {false, true}) {
+    series_t cut, q95, rec, wire_rec;
+    for (unsigned seed = 1; seed <= 5; ++seed) {
+      for (int len_s = 2; len_s <= 26; len_s += 2) {
+        const std::int64_t end = 30'000 + len_s * 1000;
+        simulator_t sim {params_for(adaptive), p4_link(end), seed};
+        sim.run(end + 20'000);
+        const auto first = sim.first_time(30'000, [](const auto &s) {
+          return s.decision.action == abr::action_e::decrease;
+        });
+        cut.v.push_back(first < 0 ? std::nan("") : static_cast<double>(first - 30'000));
+        std::vector<double> q;
+        for (const auto &s : sim.history) {
+          if (s.t >= 30'000 && s.t < end) {
+            q.push_back(s.queue_delay_ms);
+          }
+        }
+        q95.v.push_back(pct(q, 95));
+        const auto video = sim.first_time(end, [](const auto &s) {
+          return s.decision.bitrate_kbps >= 0.9 * ceiling_kbps;
+        });
+        rec.v.push_back(video < 0 ? 1e9 : (video - end) / 1000.0);
+        const auto wire = sim.first_time(end, [&](const auto &s) {
+          return s.decision.wire_budget_kbps >= 0.9 * sim.controller.wire_max_kbps();
+        });
+        wire_rec.v.push_back(wire < 0 ? 1e9 : (wire - end) / 1000.0);
       }
     }
-    say("S4 (ENet acks) seed %u: video >= 90%% after %.1f s, wire >= 90%% after %.1f s, peak FEC after 30 s %d%%\n", seed, video < 0 ? -1.0 : (video - 50'000) / 1000.0, wire < 0 ? -1.0 : (wire - 50'000) / 1000.0, peak_fec);
+    say("| %s | %.0f (%.0f) | %.0f (%.0f) | %.1f (%.1f) | %.1f (%.1f) |\n", adaptive ? "10-40" : "20", cut.median(), cut.max(), q95.median(), q95.max(), rec.median(), rec.max(), wire_rec.median(), wire_rec.max());
   }
+  say("\n");
+}
+
+TEST(DISABLED_AbrSimulationReport, LossAndS4) {
+  say("## Random loss, bursts and S4\n\n");
+  for (const bool adaptive : {false, true}) {
+    const char *fec = adaptive ? "10-40" : "20";
+    {
+      // 12% random loss from 10 s: FEC reaction and loss-only cuts
+      link_t link;
+      link.random_loss = [](std::int64_t t, std::mt19937 &) {
+        return t > 10'000 ? 0.12 : 0.0;
+      };
+      simulator_t sim {params_for(adaptive), link, 5};
+      sim.run(25'000);
+      const auto up = sim.first_time(10'000, [](const auto &s) {
+        return s.decision.fec_changed && s.decision.fec_percentage > 20;
+      });
+      int cuts = 0;
+      for (const auto &s : sim.history) {
+        cuts += s.decision.action == abr::action_e::decrease ? 1 : 0;
+      }
+      say("- FEC %s, 12%% random loss from 10 s: FEC up %s, %d cuts, bitrate at 25 s %d kbps (%.0f%%), FEC %d%%\n", fec, up < 0 ? "never (fixed)" : (std::to_string(up - 10'000) + " ms").c_str(), cuts, sim.history.back().decision.bitrate_kbps, 100.0 * sim.history.back().decision.bitrate_kbps / ceiling_kbps, sim.history.back().decision.fec_percentage);
+    }
+    {
+      // S4 with Sunshine's RTT path (ENet acknowledgements and report lag), 5 seeds
+      series_t video;
+      for (unsigned seed = 1; seed <= 5; ++seed) {
+        link_t link;
+        link.capacity_kbps = [](std::int64_t t) {
+          return (t >= 30'000 && t < 50'000) ? 2'000.0 : 60'000.0;
+        };
+        link.random_loss = [](std::int64_t, std::mt19937 &) {
+          return 0.001;
+        };
+        link.extra_delay_ms = [](std::int64_t, std::mt19937 &rng) {
+          return std::abs(std::normal_distribution<double> {0.0, 2.0}(rng));
+        };
+        simulator_t sim {params_for(adaptive), link, seed};
+        sim.enet_rtt = true;
+        sim.run(80'000);
+        const auto v = sim.first_time(50'000, [](const auto &s) {
+          return s.decision.bitrate_kbps >= 0.9 * ceiling_kbps;
+        });
+        video.v.push_back(v < 0 ? 1e9 : (v - 50'000) / 1000.0);
+      }
+      say("- FEC %s, S4 with ENet acknowledgements, 5 seeds: video >= 90%% of B_max after %.1f s (max %.1f)\n", fec, video.median(), video.max());
+    }
+  }
+  say("\n");
 }
