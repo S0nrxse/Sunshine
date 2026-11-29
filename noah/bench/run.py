@@ -134,6 +134,15 @@ def ensure_hold(hours):
         subprocess.run(["mb", "hold", f"{int(hours + 1)}h"], check=False)
 
 
+def owner_stream_active():
+    """Between runs our client has quit, so a bound UDP 47998 means someone else streams. Two checks 10 s
+    apart, so the tail of our own session teardown is not mistaken for one."""
+    if pc_status().get("sunshine_streaming") != "True":
+        return False
+    time.sleep(10)
+    return pc_status().get("sunshine_streaming") == "True"
+
+
 def cmd_check(a):
     st = pc_status()
     log(f"PC: windows_ssh={st.get('windows_ssh')} console_user={st.get('console_user')!r} "
@@ -489,6 +498,8 @@ def cmd_run(a):
                     run_idx += 1
                     remote.lock_heartbeat("service", token)
                     ensure_hold(2)
+                    if run_idx > 1 and owner_stream_active():
+                        raise SystemExit("a Sunshine stream is active between bench runs (the owner?); stopping")
                     if arm != current_arm:
                         switch_arm(armd[arm])
                         current_arm = arm
