@@ -118,6 +118,7 @@ stock config, no overrides).
 | `stock` | `C:\Program Files\Sunshine` | none |
 | `abr-fec20` | `dc0d5a00a5` | as `abr`, but `abr_fec_min = abr_fec_max = 20` (fixed FEC; the 2026-11-29 tuning round) |
 | `fork-off` | `dc0d5a00a5` | none (diagnostic: fork build with every fork option off) |
+| `base-nocap` | `63d35f702e` | `packetsize = 0` (diagnostic: no packet size limit, see results/decodefail-20261129.md) |
 
 How overrides are applied without touching the stock config: BUILD's builds read
 `C:\Program Files\Sunshine\config` through a `config` junction, and `sunshinesvc.exe` starts
@@ -209,7 +210,7 @@ Interpretation choices (GOALS does not pin these down; change them in the profil
 ## Client
 
 `noah-bench-client` uses moonlight-common-c **f900dd4767759c7b9d0e93bcea666b55c69ea62f**, the
-submodule commit of moonlight-qt **v6.2.0**, unmodified, so FEC status feedback, loss stats,
+submodule commit of moonlight-qt **v6.2.0**, unmodified (built with `FEC_VERBOSE`, which only adds a log line), so FEC status feedback, loss stats,
 RFI and IDR requests behave as in the owner's client. Pairing, serverinfo, app list, launch
 and quit come from moonlight-embedded's libgamestream (33142e58). It mirrors moonlight-qt 6.2.0:
 - decoder capabilities of the macOS Metal renderer: `CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC
@@ -232,6 +233,21 @@ Outputs per run: `frames.csv`, `seconds.csv`, `client.json`, `client.log`, `stre
 | `bytes` | frame size |
 | `result` | `ok`, `lost` (never delivered: network loss or dropped while waiting for RFI/IDR recovery), `send_fail`, `recv_fail`, `no_output`, `reject_non_idr` |
 | `host_latency_ms` | Sunshine's host processing latency from the frame header (0 = not reported) |
+| `rtp_ts` | RTP timestamp (90 kHz) |
+| `fec_shards` | video data shards FEC recovered in this frame (from moonlight-common-c's `FEC_VERBOSE` log line) |
+| `dec_errs` | libavcodec error messages logged while decoding this frame |
+| `zero_run` | longest run of zero bytes followed by more data; ≥ 16 in a P frame means bytes were inserted (see [results/decodefail-20261129.md](results/decodefail-20261129.md)) |
+
+Diagnostic client options, passed with `run.py run --client-args='...'` (use `=` when the value starts with `--`
+and has no space): `--packet-size N` (default 1392), `--codec h264` (default `hevc`; no RFI for H.264, as on the
+Mac), `--no-rfi`. `run.py run --client-variant fix` uses moonlight-common-c with
+`client/patches/mlc-recovered-shard-length.patch` (`client/build-fix`). `NOAH_BENCH_WSL_DIR` puts the WSL copy
+somewhere other than the shared `~/sunshine-noah-bench`.
+
+**Packet size:** Sunshine's `packetsize = 1256` makes it send shorter packets than the client's 1392, so every
+FEC-recovered shard gets 136 zero bytes inserted into the frame (moonlight-common-c sizes recovered shards by the
+negotiated size). Frames that FFmpeg still decodes are corrupt. Use `--packet-size 1248` for runs that should
+not measure this.
 
 `seconds.csv`: RTT and variance from `LiGetEstimatedRttInfo` (ENet's smoothed estimate),
 connection status (0 okay, 1 poor), frames received/ok/lost, decode errors, video and goodput
@@ -312,7 +328,9 @@ one such line per encoder reconfiguration, at a level the default config writes 
   measured "1 in 5 pings" should be matched instead.
 - **RTT** is moonlight-common-c's ENet estimate, sampled once per second, not per packet.
 - **Decoder.** FFmpeg's software HEVC decoder is more tolerant of damaged input than
-  VideoToolbox, so `send_fail` may be rarer than `DR_NEED_IDR` on the Mac. Network loss and
+  VideoToolbox, so `send_fail` may be rarer than `DR_NEED_IDR` on the Mac. With `OUTPUT_CORRUPT` it also shows
+  most damaged frames instead of failing (about 98% of frames with inserted bytes decode "ok"), so use
+  `zero_run` and `fec_shards`, not `result`, to count corrupt input. Network loss and
   RFI/IDR behavior, which come from moonlight-common-c, are unaffected.
 - **Workload.** The clip starts when the app launches, a few seconds before the stream; the
   first 10 s are discarded. The player renders on the same GPU as NVENC.

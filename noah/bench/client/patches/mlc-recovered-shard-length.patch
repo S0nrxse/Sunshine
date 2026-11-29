@@ -1,0 +1,34 @@
+diff --git a/src/RtpVideoQueue.c b/src/RtpVideoQueue.c
+index a4e022e..b7b1841 100644
+--- a/src/RtpVideoQueue.c
++++ b/src/RtpVideoQueue.c
+@@ -288,9 +288,16 @@ static int reconstructFrame(PRTP_VIDEO_QUEUE queue) {
+     int droppedRtpPacketLength = 0;
+ #endif
+ 
++    // Sunshine-NOAH bench: the host may send shorter packets than we negotiated (Sunshine's
++    // packetsize limit). A recovered data shard is then only as long as the received ones.
++    int shardLength = 0;
++
+     PRTPV_QUEUE_ENTRY entry = queue->pendingFecBlockList.head;
+     while (entry != NULL) {
+         unsigned int index = U16(entry->packet->sequenceNumber - queue->bufferLowestSequenceNumber);
++        if (entry->length > shardLength) {
++            shardLength = entry->length;
++        }
+ 
+ #ifdef FEC_VALIDATION_MODE
+         if (index == dropIndex) {
+@@ -444,7 +451,11 @@ cleanup_packets:
+                 // it may be a legitimate part of the H.264 bytestream.
+ 
+                 LC_ASSERT(isBefore16(rtpPacket->sequenceNumber, queue->bufferFirstParitySequenceNumber));
+-                queuePacket(queue, queueEntry, rtpPacket, StreamConfig.packetSize + dataOffset, false, true);
++                int recoveredLength = StreamConfig.packetSize + dataOffset;
++                if (shardLength > 0 && shardLength < recoveredLength) {
++                    recoveredLength = shardLength;
++                }
++                queuePacket(queue, queueEntry, rtpPacket, recoveredLength, false, true);
+             } else if (packets[i] != NULL) {
+                 free(packets[i]);
+             }

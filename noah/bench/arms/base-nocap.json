@@ -1,0 +1,6 @@
+{
+  "description": "Diagnostic (decode failures): upstream v2026.914.233613 with the stock config but no packetsize limit (packetsize = 0), so Sunshine sends the packet size the client negotiated",
+  "ref": "v2026.914.233613",
+  "build": "63d35f702e",
+  "overrides": {"packetsize": "0"}
+}

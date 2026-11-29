@@ -37,10 +37,12 @@ REPO = HERE.parent.parent
 CREDS = Path.home() / ".config/dafleet/sunshine-gamingpc.json"
 LOCAL_RESULTS = Path.home() / ".local/share/noah-bench/results"
 WSL_HOME = "/home/peyton"
-WSL_BENCH = f"{WSL_HOME}/sunshine-noah-bench"
+# NOAH_BENCH_WSL_DIR: a separate WSL copy, so a modified client does not replace the shared one.
+WSL_BENCH = os.environ.get("NOAH_BENCH_WSL_DIR", f"{WSL_HOME}/sunshine-noah-bench")
 WSL_RESULTS = f"{WSL_HOME}/bench-results"
 WSL_KEYS = f"{WSL_HOME}/.local/share/noah-bench/keys"
 CLIENT = f"{WSL_BENCH}/client/build/noah-bench-client"
+CLIENT_FIX = f"{WSL_BENCH}/client/build-fix/noah-bench-client"  # moonlight-common-c "fix" variant
 WIN = remote.WIN_BENCH
 SAMPLER = WIN + r"\host\sampler.ps1"
 SWITCH = r"D:\sunshine-noah\bin\switch.ps1"
@@ -79,8 +81,9 @@ def api(method, path, body=None, timeout=15):
 
 # ----------------------------------------------------------------------------- WSL helpers
 
-def client_cmd(args):
-    return f"sudo ip netns exec bench-c runuser -u peyton -- {CLIENT} --keydir {WSL_KEYS} {args}"
+def client_cmd(args, variant="stock"):
+    exe = CLIENT_FIX if variant == "fix" else CLIENT
+    return f"sudo ip netns exec bench-c runuser -u peyton -- {exe} --keydir {WSL_KEYS} {args}"
 
 
 def net_up():
@@ -88,12 +91,14 @@ def net_up():
 
 
 def cmd_sync(a):
-    subprocess.run(["rsync", "-a", "--delete", "--exclude", "client/third_party", "--exclude", "client/build",
+    subprocess.run(["rsync", "-a", "--delete", "--exclude", "client/third_party", "--exclude", "client/build", "--exclude", "client/build-fix",
                     "--exclude", "results", "--exclude", "__pycache__", f"{HERE}/", f"gamingpc-wsl:{WSL_BENCH}/"],
                    check=True)
     log("synced to WSL; building client")
     print(remote.wsl(f"cd {WSL_BENCH}/client && ./deps.sh && cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo"
-                     f" >/dev/null && cmake --build build -j8 2>&1 | tail -1", timeout=900))
+                     f" >/dev/null && cmake --build build -j8 2>&1 | tail -1"
+                     f" && cmake -S . -B build-fix -DCMAKE_BUILD_TYPE=RelWithDebInfo -DNOAH_MLC_VARIANT=fix"
+                     f" >/dev/null && cmake --build build-fix -j8 2>&1 | tail -1", timeout=900))
     for f in ("sampler.ps1", "lock-keeper.ps1", "arm.ps1"):
         remote.upload(HERE / "host" / f, WIN + "\\host\\" + f)
     log("uploaded host scripts")
@@ -343,7 +348,7 @@ def run_one(sess, armd, prof_id, bitrate, rep, a, run_idx):
             "seconds": a.seconds, "warmup_s": WARMUP_S, "quiet_limit_pct": QUIET_LIMIT,
             "win_utc_offset_min": sess["tz"], "arm_identity": sess["arm_identity"].get(arm),
             "arm_build": armd["build"], "arm_overrides": arm_overrides(armd, sess["name"]),
-            "functional": a.functional}
+            "functional": a.functional, "client_args": a.client_args, "client_variant": a.client_variant}
     # quiet host
     if not a.functional:
         wait_cpu_heavy_free()
@@ -367,7 +372,8 @@ def run_one(sess, armd, prof_id, bitrate, rep, a, run_idx):
     t_start = time.time()
     cl = subprocess.run(remote.WSL_SSH + [client_cmd(
         f"--app '{APP_NAME if not a.app else a.app}' --out {wsl_dir} --seconds {a.seconds} --bitrate {bitrate} "
-        f"--width 1920 --height 1080 --fps 60 --iface bc0")], capture_output=True, text=True,
+        f"--width 1920 --height 1080 --fps 60 --iface bc0 {a.client_args}", a.client_variant)],
+        capture_output=True, text=True,
         timeout=a.seconds + 180, stdin=subprocess.DEVNULL)
     (local / "client.stderr").write_text(cl.stderr)
     log(f"client rc={cl.returncode}: {cl.stderr.strip().splitlines()[-1] if cl.stderr.strip() else ''}")
@@ -598,6 +604,9 @@ def main():
     s.add_argument("--retries", type=int, default=1, help="extra attempts for an invalid run")
     s.add_argument("--functional", action="store_true", help="unmeasured: ignore cpu-heavy and quiet checks")
     s.add_argument("--app", help="stream this existing app instead of installing the workload app")
+    s.add_argument("--client-args", default="", help="extra client options, e.g. '--packet-size 1248 --no-rfi'")
+    s.add_argument("--client-variant", choices=("stock", "fix"), default="stock",
+                   help="client build: stock moonlight-common-c, or the recovered-shard-length patch")
     s.add_argument("--p1-ref-mbps", type=float, help="P4 recovery reference (base P1 video Mbps) if not in the session")
     s = sub.add_parser("netcal")
     s.add_argument("--profiles", default="P0,P1,P2,P3,P4,P5")
