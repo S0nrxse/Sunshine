@@ -102,10 +102,12 @@ git config core.autocrlf false
 git remote get-url upstream >/dev/null 2>&1 || git remote add upstream '$UpstreamUrl'
 git remote set-url origin '$OriginUrl'
 git remote set-url upstream '$UpstreamUrl'
+t_f=`$SECONDS
 git fetch --prune --quiet origin '+refs/heads/*:refs/remotes/origin/*'
 git fetch --quiet --no-tags origin '+refs/tags/*:refs/tags/*'
 # Upstream tags last, so an upstream release tag always means the upstream commit.
 git fetch --quiet --no-tags upstream '+refs/tags/*:refs/tags/*'
+echo "fetch: `$(( SECONDS - t_f )) s"
 "@
   Invoke-Msys2 $git | Out-Null
 
@@ -133,9 +135,17 @@ $envPrelude
 cd '$msysSrc'
 git -c advice.detachedHead=false checkout --quiet --force --detach '$sha'
 git clean -ffdq
-git submodule sync --quiet --recursive
-git submodule update --init --recursive --force --jobs 8 --filter=blob:none
-git submodule foreach --quiet --recursive 'git clean -ffdq'
+# Skip the (slow on Windows) submodule pass when every submodule is already at its
+# pinned commit; the status check below still catches modified submodule content.
+t_sub=`$SECONDS
+if git submodule status --recursive | grep -q '^[^ ]'; then
+  git submodule sync --quiet --recursive
+  git submodule update --init --recursive --force --jobs 8 --filter=blob:none
+  git submodule foreach --quiet --recursive 'git clean -ffdq'
+  echo "submodules updated in `$(( SECONDS - t_sub )) s"
+else
+  echo "submodules: all at pinned commits"
+fi
 dirty=`$(git status --porcelain --ignore-submodules=none)
 if [ -n "`$dirty" ]; then echo "source tree not clean after checkout:"; echo "`$dirty"; exit 1; fi
 "@
