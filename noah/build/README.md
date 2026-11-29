@@ -228,6 +228,120 @@ so a reboot comes back on stock. Its binary path is
   checks that the caller already holds it (`lock.ps1 acquire service`), which is
   how `pc.sh verify` holds it across several steps.
 
-## Verification results
+## Keeping the PC on
 
-(Filled in below by the build agent; see "Results".)
+Metal Bunny's powerd turns the PC off after about 25 idle minutes. It cannot
+see SSH-only work such as builds and switches. On 2026-11-28 at 19:02 EST it
+powered the PC off in the middle of a verify, because the shared hold
+(`~/.local/state/metal-bunny/gamingpc-hold`, one file for all agents) had been
+replaced by a shorter one.
+
+`pc.sh` now runs `mb hold 3h` before every command when less than 90 minutes of
+hold remain. It never shortens a longer hold. `NOAH_NO_HOLD=1` turns this off.
+If the plug is already off, run `gamingpc on`; `mb hold` alone did not power it
+back on.
+
+## Results (2026-11-28)
+
+Toolchain:
+- MSYS2 installer `20261120`, checksum verified
+- gcc 16.2.0 (MSYS2 Rev7), CMake 4.5.1, Ninja 1.13.2, ccache 4.14.3, git 2.56.1
+- Node v26.13.1, checksum verified
+- Static Qt 6.12.0, OpenSSL 4.1.0
+
+### Builds
+
+| Build id | Ref | Commit | `sunshine.exe` SHA-256 |
+| --- | --- | --- | --- |
+| `63d35f702e` | `v2026.914.233613` (baseline, upstream tag; SHA checked against `upstream`) | `63d35f70` | `bad9ee3b29ea...` |
+| `47b7606776` | `noah/main` | `47b76067` | `bad9ee3b29ea...` |
+
+`noah/main` differs from the tag only in `noah/*.md`. The two builds are
+byte-identical (`sunshine.exe` and `tools\sunshinesvc.exe`), which confirms that
+the pipeline adds nothing ref-specific to the binary.
+
+Both arms must come from the same build tree configuration. When the CPM source
+cache moved from `_deps` to `cpm-cache`, the embedded dependency paths changed
+and so did the bytes (`ff8c2b16...` before, `bad9ee3b...` after). After any
+change to the pipeline's options, rebuild the baseline.
+
+### Build times on the 5600X (12 jobs, Defender real-time scanning on)
+
+| Case | Total | Detail |
+| --- | --- | --- |
+| Cold: empty ccache, new build tree | 405 s | 31 s fetch/checkout (first clone and submodules), 8 s configure, 362 s compile (260 misses), 4 s install |
+| New build tree, warm ccache and CPM cache (`-Clean`) | 207 s | 29 s fetch, 121 s configure, 52 s compile (262/262 hits, includes `npm ci` and vite), 4 s install |
+| Rebuild, no source change (another ref with the same code) | 23 s | 17 s fetch/checkout, 1 s ninja, 4 s install |
+| Edit one `.cpp` (ccache miss) | +19.4 s | ninja: compile `src/stream.cpp` and link `sunshine.exe` |
+| Revert that edit (ccache hit) | +6.6 s | mostly the link |
+
+Configure and the git steps dominate small rebuilds. Process creation is slow on
+Windows, and Defender scans every file. A Defender exclusion for `D:\msys64` and
+`D:\sunshine-noah` would probably speed this up. That is the owner's call, so it
+is not set.
+
+### Verification (`pc.sh verify <id>`, every check passed)
+
+For each build:
+
+1. **Switch.** The switch to `SunshineNoahService` was healthy in 21-25 s.
+   `sunshine.exe` ran from `D:\sunshine-noah\builds\<id>\` in console session 1.
+2. **Serverinfo from WSL.** `curl http://127.0.0.1:47989/serverinfo` returned
+   `<hostname>Gaming PC</hostname>`. The `uniqueid` (`2961F061-...`) is the same
+   as stock's; it comes from `sunshine_state.json`.
+3. **Log.** The log said `Sunshine version: 2026.914.233613 commit: noah-build`
+   (stock logs its real SHA). The encoder probe found
+   `Found HEVC encoder: hevc_nvenc [nvenc]` and `Found H.264 encoder: h264_nvenc [nvenc]`.
+4. **Back to stock.** Stock was healthy again in 22-24 s, and WSL serverinfo
+   answered.
+
+Pairing state, checked on `742475f53b`, the same code:
+
+- The HTTPS pairing certificate on 47984 is identical for fork and stock: SHA-256
+  `71:3D:85:F4:...:A9:D1`, `CN=Sunshine Gamestream Host`.
+- The web API (`/api/clients/list`) accepts the stock login and lists the same
+  paired clients (`MacBook Air`, `noah-bench`).
+
+Idle memory, perf counter `Working Set - Private`, median of 12 samples over
+60 s after 60 s of uptime, each arm against a freshly started stock in the same
+run:
+
+| Run | Fork private WS | Stock private WS | Fork private bytes | Stock private bytes |
+| --- | --- | --- | --- | --- |
+| `63d35f702e` (first baseline build) | 14.91 MB | 14.94 MB | 26.72 MB | 27.61 MB |
+| `742475f53b` | 15.17 MB | 15.36 MB | 27.84 MB | 27.63 MB |
+| `47b7606776` | 15.35 MB | 15.05 MB | 27.78 MB | 26.97 MB |
+| `63d35f702e` (rebuilt) | 14.95 MB | 14.84 MB | 27.43 MB | 27.12 MB |
+
+Fork and stock are within 0.5 MB of each other, which is run-to-run noise. The
+RAM target is baseline +10 MB.
+
+Switcher failure paths:
+
+- **Broken build.** A fake build whose `Sunshine.exe` exits at once did not
+  become healthy within `-HealthTimeoutSec 20`. The switcher logged the error,
+  restored stock (healthy 23 s later) and exited 1.
+- **Unknown build id.** It was refused before anything stopped (exit 1).
+- **Both services stopped.** With both stopped by hand, `switch.ps1 stock`
+  started stock (healthy in 24 s, exit 0).
+- **Power loss.** After an unplanned power-off, Windows booted with
+  `SunshineService` running and `SunshineNoahService` stopped.
+
+## Limitations
+
+- **Shared logs.** Fork and stock share `config\sunshine.log` (rotated `.1` to
+  `.5`) and `C:\Windows\Temp\sunshine.log`. A fork run pushes older stock logs
+  out of the rotation.
+- **Firewall rules.** Each build that has run gets two `Sunshine-NOAH <id>`
+  firewall rules. Remove old ones with
+  `Get-NetFirewallRule -DisplayName 'Sunshine-NOAH <id>' | Remove-NetFirewallRule`
+  when deleting a build.
+- **Build ids.** The id is the commit, so a `-Tests` build and a plain build of the
+  same commit write the same `builds\<id>`. The last one wins. `sunshine.exe` is
+  expected to be the same either way; the test binary stays in
+  `cmake-build-release-tests`.
+- **Version string.** The pinned `BUILD_VERSION` means the web UI shows
+  `2026.914.233613` for every fork build. Use `build-info.json` or `pc.sh probe`
+  to tell builds apart.
+- **Leftover locks.** A lock taken with `lock.ps1` (pid 0) by a session that dies,
+  for example in a power loss, stays until its owner releases it or it is 2 h old.
