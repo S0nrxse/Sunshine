@@ -1,0 +1,5 @@
+{
+  "description": "The installed stock release (C:\\Program Files\\Sunshine, SunshineService), sanity check",
+  "build": "stock",
+  "overrides": {}
+}

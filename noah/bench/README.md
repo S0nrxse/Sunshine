@@ -82,8 +82,9 @@ noah/bench/run.py run --arms stock,<build-id> --profiles P0,P1,P2,P3,P4,P5 --rep
 # Unmeasured smoke test (ignores the cpu-heavy lock and background load), e.g. at the login screen:
 noah/bench/run.py run --functional --app Desktop --profiles P3 --reps 1 --seconds 30 --bitrate 20000
 
+noah/bench/ab-full.sh   # the whole GOALS A/B sequence (base,abr; pacing; stock; soak), ~4.5 h
 noah/bench/run.py analyze ~/.local/share/noah-bench/results/<session>   # recompute the report
-noah/bench/run.py cleanup --backup 'D:\sunshine-noah\bench\backup\apps.json.<stamp>' --down  # after a crash
+noah/bench/run.py cleanup --backup 'D:\sunshine-noah\bench\backup\apps.json.<stamp>' --down --arms  # after a crash
 ```
 
 What one session does:
@@ -102,6 +103,51 @@ What one session does:
 4. Removes the app through the API, writes the original `apps.json` bytes back, switches back
    to stock if needed, clears the qdiscs and releases the lock, even after an error.
 5. Writes `report.md` and `aggregate.json`.
+
+### Arms
+
+An arm is `arms/<name>.json`: a BUILD build id plus `sunshine.conf` overrides. `--arms` takes arm
+names; `stock` is the installed release, and a bare build id still works (it runs with the shared
+stock config, no overrides).
+
+| Arm | Build | Overrides |
+| --- | --- | --- |
+| `base` | `63d35f702e` (upstream `v2026.914.233613`, same pipeline) | none |
+| `abr` | `85685fbc96` (`noah/main`) | `abr_enabled = enabled`, `abr_fec_min = 10`, `abr_fec_max = 40`, `abr_metrics_path = D:\sunshine-noah\bench-results\{session}\{arm}` |
+| `abr-pace100`, `abr-pace200` | `85685fbc96` | as `abr`, plus `noah_pacing_mbps = 100` / `200` |
+| `stock` | `C:\Program Files\Sunshine` | none |
+
+How overrides are applied without touching the stock config: BUILD's builds read
+`C:\Program Files\Sunshine\config` through a `config` junction, and `sunshinesvc.exe` starts
+`Sunshine.exe` without arguments, so a build cannot be pointed at another config file. Sunshine's
+appdata on Windows is `<exe dir>\config`. At session start `host/arm.ps1 prepare` copies the build
+(without the junction) to `D:\sunshine-noah\arms\<name>` and writes a real
+`config\sunshine.conf` there: the stock file's lines, then `file_apps`, `file_state`,
+`credentials_file`, `pkey`, `cert` and `log_path` pointing at the stock files (pairings, web login,
+apps and the shared log as before), then the overrides. `switch.ps1 arm-<name>` runs it. Every
+non-stock arm, `base` included, runs this way, so the arms differ only in build and overrides. Only
+`display_device.state` and `portal_token` are per arm. At the end the runner switches to stock,
+removes the arm directories and their firewall rules (`arm.ps1 remove-all`), and compares SHA-256
+of the stock `sunshine.conf` and `apps.json` with the values from the session start
+(`session.json`: `stock_hashes_before/after`, `stock_config_identical`).
+
+ABR metrics: the fork writes one CSV per stream session into the arm's `abr_metrics_path`. After
+each run the runner finds the file in the run's Sunshine log ("ABR: writing per-tick metrics to"),
+moves it to `D:\sunshine-noah\bench-results\<session>\<run>\abr-metrics.csv` and copies it into
+the run directory. The analyzer counts every bitrate and FEC change from it (the info log folds
+changes into one line per second), and reports time at the ceiling, minimum and mean bitrate,
+FEC and bitrate per 10 s, the largest number of changes in any 2 s, direction reversals, decrease
+reasons, and for P4 the encoder's first cut and return to 90% of its ceiling. CSV times are aligned
+to stream time through the file name's open time (Windows clock) and the client's t0 (WSL clock),
+so within about 1 s.
+
+P4 recovery (GOALS): seconds after capacity returns until the delivered **video** bitrate is at least
+90% of the base arm's median P1 video bitrate (same requested bitrate, same session; or
+`--p1-ref-mbps`) for 3 s in a row (`recovery_to_90pct_p1_s`). The older wire-rate metric
+(`recovery_to_90pct_s`, 90% of requested) is still reported. The report ends with a table of every
+GOALS target for each fork arm against the first arm: met, not met (misses and the arms differ by
+the GOALS rule), or inconclusive (the median misses within run-to-run noise, or improves without
+significance).
 
 ### Locks
 

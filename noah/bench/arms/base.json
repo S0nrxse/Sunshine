@@ -1,0 +1,6 @@
+{
+  "description": "GOALS baseline: upstream v2026.914.233613 built by the same pipeline as the fork, no overrides",
+  "ref": "v2026.914.233613",
+  "build": "63d35f702e",
+  "overrides": {}
+}

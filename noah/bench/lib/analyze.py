@@ -193,7 +193,18 @@ def run_summary(run_dir, profile, meta):
                     "drop_excess_rtt_median_ms": r(pct(drop, 50), 1),
                     "recovery_to_90pct_s": rec})
 
-    # --- bitrate changes (host log)
+    # per-second delivered video bitrate after capacity returns (P4 recovery vs the baseline's P1)
+    if sched and not sched.get("repeat_s"):
+        vps = {int(s["t_s"]): int(s["video_bytes"]) * 8 / 1e6 for s in read_csv(run_dir / "seconds.csv")
+               if s["video_bytes"] not in ("", "-1")}
+        t_back = sched["steps"][2][0]
+        out["p4_back_s"] = t_back
+        out["p4_video_mbps_after_back"] = [r(vps.get(t, 0.0), 3) for t in range(t_back + 1, dur + 1)]
+
+    # --- ABR controller metrics (per-run CSV written by the fork, 1 row per 100 ms tick)
+    out.update(abr_csv_metrics(run_dir, meta, t0_ms, warm, dur, profile))
+
+    # --- bitrate changes (host log; rate-limited to 1 line/s, so it undercounts: see abr_*)
     changes = []
     tz = meta.get("win_utc_offset_min")
     slog = run_dir / "sunshine.log"
@@ -206,9 +217,16 @@ def run_summary(run_dir, profile, meta):
                 rel = (t_utc - t0_ms) / 1000.0
                 if warm <= rel < dur:
                     changes.append(rel)
-    out["bitrate_changes"] = len(changes)
-    out["bitrate_changes_per_min"] = r(len(changes) / mins, 2)
-    out["min_change_interval_s"] = r(min((b - a for a, b in zip(changes, changes[1:])), default=None), 2)
+    out["bitrate_change_log_lines"] = len(changes)
+    if "abr_bitrate_changes" in out:
+        # The metrics CSV has every change; the info log folds changes into 1 line per second.
+        out["bitrate_changes"] = out["abr_bitrate_changes"]
+        out["bitrate_changes_per_min"] = out["abr_bitrate_changes_per_min"]
+        out["min_change_interval_s"] = out["abr_min_change_interval_s"]
+    else:
+        out["bitrate_changes"] = len(changes)
+        out["bitrate_changes_per_min"] = r(len(changes) / mins, 2)
+        out["min_change_interval_s"] = r(min((b - a for a, b in zip(changes, changes[1:])), default=None), 2)
 
     # --- host
     host = [h for h in read_csv(run_dir / "host.csv")
@@ -259,6 +277,135 @@ def run_summary(run_dir, profile, meta):
         out["notes"].append(f"connection terminated early (code {client.get('terminated_code')})")
         out["valid"] = False
     return out
+
+
+ABR_FILE_RE = re.compile(r"abr_(\d+)_(\d{12,})\.csv$")
+
+
+def abr_csv_metrics(run_dir, meta, t0_ms, warm, dur, profile):
+    """Metrics from the fork's per-tick ABR CSV (abr-metrics.csv in the run directory).
+
+    Time base: the CSV's t_ms counts from the session's first controller tick; the original file
+    name (meta abr_metrics_file, abr_<session>_<unix ms at open>.csv, Windows clock) gives its
+    epoch. The client's t0 is WSL's clock, which is stepped by up to ~1 s (README Known limits),
+    so CSV times are aligned to stream time within about 1 s.
+    """
+    rows = read_csv(Path(run_dir) / "abr-metrics.csv")
+    if not rows:
+        return {}
+    m = ABR_FILE_RE.search(meta.get("abr_metrics_file") or "")
+    offset_s = (int(m.group(2)) - t0_ms) / 1000.0 if m and t0_ms else 0.0
+    ticks = []
+    for x in rows:
+        try:
+            ticks.append({"t": int(x["t_ms"]) / 1000.0 + offset_s, "br": int(x["bitrate_kbps"]),
+                          "fec": int(x["fec_percentage"]), "bc": x["bitrate_changed"] == "1",
+                          "fc": x["fec_changed"] == "1", "act": x["action"], "q": fnum(x["queue_delay_ms"]),
+                          "lost": int(x["packets_lost"] or 0), "unrec": int(x["blocks_unrecoverable"] or 0),
+                          "reasons": x["reasons"], "wire": int(x["wire_budget_kbps"])})
+        except (KeyError, ValueError):
+            continue
+    if not ticks:
+        return {}
+    ceiling = ticks[0]["br"]  # B_max: the session starts there (warm-up), never exceeds it
+    win = [k for k in ticks if warm <= k["t"] < dur]
+    if not win:
+        return {"abr_rows": len(ticks), "abr_csv_offset_s": r(offset_s, 2)}
+    mins = (dur - warm) / 60.0
+    ch = [k["t"] for k in win if k["bc"]]
+    fch = [k["t"] for k in win if k["fc"]]
+    gaps = [b - a for a, b in zip(ch, ch[1:])]
+    max2 = max((sum(1 for u in ch if t <= u < t + 2.0) for t in ch), default=0)
+    # Direction reversals of the applied bitrate (up then down or down then up): limit-cycle signal.
+    seq, prev, rev, last_dir = [], None, 0, 0
+    for k in win:
+        if prev is not None and k["br"] != prev:
+            d = 1 if k["br"] > prev else -1
+            if last_dir and d != last_dir:
+                rev += 1
+            last_dir = d
+        prev = k["br"]
+    fec_bins = []
+    for b0 in range(int(warm), int(dur), 10):
+        v = [k["fec"] for k in win if b0 <= k["t"] < b0 + 10]
+        fec_bins.append(r(mean(v), 1) if v else None)
+    br_bins = []
+    for b0 in range(int(warm), int(dur), 10):
+        v = [k["br"] for k in win if b0 <= k["t"] < b0 + 10]
+        br_bins.append(round(mean(v)) if v else None)
+    reasons = {}
+    for k in win:
+        if k["act"] == "decrease":
+            for rr in (k["reasons"] or "?").split("+"):
+                reasons[rr] = reasons.get(rr, 0) + 1
+    out = {
+        "abr_rows": len(ticks),
+        "abr_csv_offset_s": r(offset_s, 2),
+        "abr_ceiling_kbps": ceiling,
+        "abr_bitrate_changes": len(ch),
+        "abr_bitrate_changes_per_min": r(len(ch) / mins, 2),
+        "abr_min_change_interval_s": r(min(gaps), 2) if gaps else None,
+        "abr_max_changes_in_2s": max2,
+        "abr_reversals_per_min": r(rev / mins, 2),
+        "abr_fec_changes": len(fch),
+        "abr_fec_changes_per_min": r(len(fch) / mins, 2),
+        "abr_time_at_ceiling_pct": r(100.0 * sum(1 for k in win if k["br"] >= ceiling) / len(win), 1),
+        "abr_bitrate_min_kbps": min(k["br"] for k in win),
+        "abr_bitrate_mean_kbps": round(mean([k["br"] for k in win])),
+        "abr_fec_mean_pct": r(mean([k["fec"] for k in win]), 1),
+        "abr_fec_min_pct": min(k["fec"] for k in win),
+        "abr_fec_max_pct": max(k["fec"] for k in win),
+        "abr_fec_by_10s": fec_bins,
+        "abr_bitrate_by_10s": br_bins,
+        "abr_decrease_reasons": reasons,
+        "abr_packets_lost": sum(k["lost"] for k in win),
+        "abr_blocks_unrecoverable": sum(k["unrec"] for k in win),
+        "abr_queue_delay_p95_ms": r(pct([k["q"] for k in win if k["q"] is not None], 95), 1),
+    }
+    sched = profile.get("capacity_schedule")
+    if sched and not sched.get("repeat_s"):  # P4: encoder-side view of the drop and recovery
+        t_drop, t_back = sched["steps"][1][0], sched["steps"][2][0]
+        first_cut = next((k["t"] for k in ticks if k["t"] >= t_drop and k["act"] == "decrease"), None)
+        back = next((k["t"] for k in ticks if k["t"] >= t_back and k["br"] >= 0.9 * ceiling), None)
+        out.update({
+            "abr_p4_first_cut_after_drop_s": r(first_cut - t_drop, 2) if first_cut is not None else None,
+            "abr_p4_min_bitrate_kbps": min((k["br"] for k in ticks if t_drop <= k["t"] < t_back), default=None),
+            "abr_p4_encoder_back_to_90pct_s": r(back - t_back, 2) if back is not None else None,
+        })
+    return out
+
+
+def p4_recovery_s(series, ref_mbps, need=3):
+    """Seconds after capacity returns until delivered video bitrate is >= ref for `need` s in a row
+    (series[i] = second t_back+1+i). None if it never recovers in the run."""
+    if not series or not ref_mbps:
+        return None
+    for i in range(len(series) - need + 1):
+        if all(v is not None and v >= ref_mbps for v in series[i:i + need]):
+            return i + 1
+    return None
+
+
+def apply_p1_reference(summaries, base_arm, ref_mbps=None):
+    """GOALS P4: recovery to >= 90% of the baseline's clean (P1) delivered bitrate. The reference is
+    the median video_mbps of the base arm's valid P1 runs at the same requested bitrate (or
+    `ref_mbps` when given). Adds recovery_to_90pct_p1_s to every P4 summary; returns {bitrate: ref}."""
+    refs = {}
+    for s in summaries:
+        if s.get("profile") != "P4":
+            continue
+        br = s["bitrate_kbps"]
+        if br not in refs:
+            if ref_mbps:
+                refs[br] = ref_mbps
+            else:
+                v = [x["video_mbps"] for x in summaries if x.get("valid") and x.get("arm") == base_arm
+                     and x.get("profile") == "P1" and x.get("bitrate_kbps") == br and x.get("video_mbps")]
+                refs[br] = statistics.median(v) if v else None
+        if refs[br]:
+            s["p1_reference_video_mbps"] = r(refs[br], 3)
+            s["recovery_to_90pct_p1_s"] = p4_recovery_s(s.get("p4_video_mbps_after_back"), 0.9 * refs[br])
+    return refs
 
 
 # ------------------------------------------------------------------------------- statistics
@@ -328,7 +475,20 @@ METRICS = [
     ("goodput_ratio_capacity", "Goodput / capacity", "higher"),
     ("bitrate_changes_per_min", "Bitrate changes/min", "lower"),
     ("drop_excess_rtt_p95_ms", "P4 drop: excess RTT p95 ms", "lower"),
-    ("recovery_to_90pct_s", "P4 recovery to 90% s", "lower"),
+    ("recovery_to_90pct_s", "P4 wire >= 90% of requested s", "lower"),
+    ("recovery_to_90pct_p1_s", "P4 recovery to 90% of base P1 video s", "lower"),
+    ("video_mbps", "Delivered video bitrate Mbps", "higher"),
+    ("abr_bitrate_changes_per_min", "ABR bitrate changes/min (CSV)", "lower"),
+    ("abr_min_change_interval_s", "ABR min interval between changes s", "higher"),
+    ("abr_max_changes_in_2s", "ABR max changes in any 2 s", "lower"),
+    ("abr_reversals_per_min", "ABR direction reversals/min", "lower"),
+    ("abr_fec_changes_per_min", "ABR FEC changes/min", None),
+    ("abr_time_at_ceiling_pct", "ABR time at ceiling %", None),
+    ("abr_bitrate_min_kbps", "ABR min bitrate kbps", None),
+    ("abr_bitrate_mean_kbps", "ABR mean bitrate kbps", None),
+    ("abr_fec_mean_pct", "ABR FEC mean %", None),
+    ("abr_p4_first_cut_after_drop_s", "ABR P4 first cut after drop s", None),
+    ("abr_p4_encoder_back_to_90pct_s", "ABR P4 encoder back to 90% of ceiling s", None),
     ("sunshine_cpu_avg_pct", "Sunshine CPU avg % (12 thr)", "lower"),
     ("sunshine_cpu_p95_pct", "Sunshine CPU p95 %", "lower"),
     ("sunshine_private_ws_avg_mb", "Private WS avg MB", "lower"),
@@ -389,7 +549,116 @@ def fmt(m):
     return f"{f(m['median'])} [{f(m['min'])}–{f(m['max'])}]"
 
 
-def report(session_dir, summaries, session_meta, arms):
+def _sig(a, b):
+    """(disjoint ranges or MWU p<0.05 with >=5 runs each, p or None)."""
+    disjoint = a["min"] > b["max"] or a["max"] < b["min"]
+    p = None
+    if len(a["values"]) >= 5 and len(b["values"]) >= 5:
+        p = mann_whitney_p(a["values"], b["values"])
+    return disjoint or (p is not None and p < 0.05), p
+
+
+def _verdict_limit(base, test, limit_fn, direction):
+    """No-regression target: test median must satisfy test <= limit (lower) or >= limit (higher),
+    limit = limit_fn(base median). Met when the median satisfies it; not met when it misses and the
+    arms differ significantly (GOALS rule); inconclusive when it misses within run-to-run noise."""
+    lim = limit_fn(base["median"])
+    ok = test["median"] <= lim if direction == "lower" else test["median"] >= lim
+    sig, p = _sig(base, test)
+    if ok:
+        return "met", p, lim
+    return ("not met" if sig else "inconclusive"), p, lim
+
+
+def _verdict_improve(base, test, factor):
+    """Improvement target 'at least X% lower': test median <= factor * base median, and the arms
+    differ by the GOALS rule (better median, disjoint ranges or MWU p<0.05 with >=5 runs)."""
+    lim = factor * base["median"]
+    sig, p = _sig(base, test)
+    if base["median"] == 0 and test["median"] == 0:
+        return "inconclusive (both 0)", p, lim
+    if test["median"] <= lim and test["median"] < base["median"]:
+        return ("met" if sig else "inconclusive"), p, lim
+    return "not met", p, lim
+
+
+def goals_table(agg, summaries, base, test, bitrate=20000):
+    """Rows (area, target, metric, base, test, verdict, p) for every GOALS target this session covers."""
+    rows = []
+
+    def g(prof, metric, arm, br=bitrate):
+        return agg.get((prof, br, arm), {}).get(metric)
+
+    def add(area, target, prof, metric, kind, arg, br=bitrate):
+        b, t = g(prof, metric, base, br), g(prof, metric, test, br)
+        if not b or not t:
+            rows.append((area, target, f"{prof} {metric}", fmt(b), fmt(t), "no data", None))
+            return
+        if kind == "improve":
+            v, p, lim = _verdict_improve(b, t, arg)
+        else:
+            v, p, lim = _verdict_limit(b, t, arg, kind)
+        rows.append((area, target, f"{prof}@{br // 1000}M {metric}", fmt(b), fmt(t), v, p))
+
+    for prof in ("P0", "P1"):
+        for br in sorted({k[1] for k in agg if k[0] == prof}):
+            add(prof, "fps >= base -0.5%", prof, "delivered_fps", "higher", lambda x: x * 0.995, br)
+            add(prof, "delivered video bitrate >= 98% of base", prof, "video_mbps", "higher", lambda x: x * 0.98, br)
+            add(prof, "host latency median <= base +0.3 ms", prof, "host_latency_median_ms", "lower",
+                lambda x: x + 0.3, br)
+            add(prof, "no extra stalls", prof, "stall_count", "lower", lambda x: x, br)
+    add("P2", "stall ms/min >= 30% lower", "P2", "stall_ms_per_min", "improve", 0.7)
+    add("P2", "fps >= base", "P2", "delivered_fps", "higher", lambda x: x)
+    for prof in ("P3", "P5"):
+        add(prof, "stall ms/min >= 50% lower", prof, "stall_ms_per_min", "improve", 0.5)
+        add(prof, "unrecoverable loss >= 50% lower", prof, "unrecoverable_loss_pct", "improve", 0.5)
+    add("P4", "p95 excess RTT during drop <= 50% of base", "P4", "drop_excess_rtt_p95_ms", "improve", 0.5)
+    add("P4", "stall ms/min >= 50% lower", "P4", "stall_ms_per_min", "improve", 0.5)
+    # Recovery is absolute: <= 5 s to >= 90% of the baseline's P1 delivered video bitrate.
+    t = g("P4", "recovery_to_90pct_p1_s", test)
+    runs = [x for x in summaries if x.get("valid") and x.get("arm") == test and x.get("profile") == "P4"
+            and x.get("bitrate_kbps") == bitrate]
+    if runs:
+        rec = [x.get("recovery_to_90pct_p1_s") for x in runs]
+        never = sum(1 for v in rec if v is None)
+        worst = max((v for v in rec if v is not None), default=None)
+        ok = never == 0 and worst is not None and worst <= 5
+        bt = g("P4", "recovery_to_90pct_p1_s", base)
+        rows.append(("P4", "back to >= 90% of base P1 video bitrate within 5 s", "P4 recovery_to_90pct_p1_s",
+                     fmt(bt) + (f" ({sum(1 for x in summaries if x.get('valid') and x.get('arm') == base and x.get('profile') == 'P4' and x.get('recovery_to_90pct_p1_s') is None)} never)"),
+                     fmt(t) + (f" ({never} never)" if never else ""),
+                     "met (every run)" if ok else ("not met" if runs else "no data"), None))
+    # Stability, steady profiles (constant parameters): at most 1 change per 2 s, no limit cycles.
+    for prof in ("P0", "P1", "P2", "P3"):
+        for br in sorted({k[1] for k in agg if k[0] == prof}):
+            mx = g(prof, "abr_max_changes_in_2s", test, br)
+            if not mx:
+                continue
+            ok = mx["max"] <= 1
+            rows.append(("Stability", "<= 1 bitrate change per 2 s", f"{prof}@{br // 1000}M abr_max_changes_in_2s",
+                         "0 (fixed)", fmt(mx), "met" if ok else "not met", None))
+            rv = g(prof, "abr_reversals_per_min", test, br)
+            rows.append(("Stability", "no limit cycles (reversals/min, see FEC/bitrate series)",
+                         f"{prof}@{br // 1000}M abr_reversals_per_min", "0 (fixed)", fmt(rv),
+                         "see text" if rv and rv["median"] > 0 else "met", None))
+    # Host resources over every profile at the base bitrate.
+    for metric, target, lim in (("sunshine_cpu_avg_pct", "CPU avg <= base +0.5 pp", lambda x: x + 0.5),
+                                ("sunshine_private_ws_avg_mb", "private WS <= base +10 MB", lambda x: x + 10)):
+        for prof in sorted({k[0] for k in agg}):
+            add("CPU" if "cpu" in metric else "RAM", target, prof, metric, "lower", lim)
+    return rows
+
+
+def goals_markdown(rows, base, test):
+    lines = [f"| Area | Target | Metric | {base} median [min–max] | {test} median [min–max] | Verdict | p |",
+             "|---|---|---|---|---|---|---|"]
+    for area, target, metric, b, t, v, p in rows:
+        lines.append(f"| {area} | {target} | `{metric}` | {b} | {t} | {v} | {'' if p is None else f'{p:.3f}'} |")
+    return "\n".join(lines)
+
+
+def report(session_dir, summaries, session_meta, arms, p1_ref_mbps=None):
+    refs = apply_p1_reference(summaries, arms[0], p1_ref_mbps)
     agg = aggregate(summaries)
     keys = sorted({(s["profile"], s["bitrate_kbps"]) for s in summaries})
     lines = [f"# Sunshine-NOAH bench: {session_meta.get('session')}", ""]
@@ -416,10 +685,29 @@ def report(session_dir, summaries, session_meta, arms):
             if len(arms) > 1:
                 row += " | " + " | ".join(compare(cells[0], c, direction) for c in cells[1:])
             lines.append(row + " |")
+        for a in arms:
+            series = [x for x in summaries if x.get("valid") and x["arm"] == a and x["profile"] == prof
+                      and x["bitrate_kbps"] == br and x.get("abr_fec_by_10s")]
+            if series:
+                def med_bins(key):
+                    cols = list(zip(*[x[key] for x in series]))
+                    return ", ".join("–" if not [v for v in c if v is not None] else
+                                     f"{statistics.median([v for v in c if v is not None]):.0f}" for c in cols)
+                lines += ["", f"`{a}` per 10 s from t = {series[0]['window_s'][0]} s (median of {len(series)} runs): "
+                          f"FEC % {med_bins('abr_fec_by_10s')}; encoder kbps {med_bins('abr_bitrate_by_10s')}"]
         bad = [s for s in summaries if s["profile"] == prof and s["bitrate_kbps"] == br and not s.get("valid")]
         if bad:
             lines += ["", "Discarded: " + "; ".join(f"{s['run']} ({', '.join(s['notes'])})" for s in bad)]
         lines.append("")
+    if refs:
+        lines += ["P4 recovery reference (90% of it is the threshold): " + ", ".join(
+            f"{br // 1000} Mbps: base P1 video {v:.3f} Mbps" if v else f"{br // 1000} Mbps: no base P1 run"
+            for br, v in refs.items()), ""]
+    for t in arms[1:]:
+        if t == "stock":
+            continue
+        lines += [f"## GOALS targets: `{t}` against `{arms[0]}`", "", goals_markdown(goals_table(agg, summaries, arms[0], t),
+                                                                                      arms[0], t), ""]
     text = "\n".join(lines) + "\n"
     Path(session_dir, "report.md").write_text(text)
     Path(session_dir, "aggregate.json").write_text(json.dumps(

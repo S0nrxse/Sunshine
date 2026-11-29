@@ -6,6 +6,9 @@
   switch.ps1 stock        Stop SunshineNoahService, start the stock SunshineService.
   switch.ps1 <build-id>   Stop whichever runs, point SunshineNoahService at
                           D:\sunshine-noah\builds\<build-id>\tools\sunshinesvc.exe, start it.
+  switch.ps1 arm-<name>   Like a build id, but run the bench arm instance D:\sunshine-noah\arms\<name>
+                          (a copy of a build with its own config\sunshine.conf; see
+                          noah/bench/host/arm.ps1). The stock config is not touched.
   switch.ps1 status       Show both services, the running sunshine.exe and serverinfo.
 
   Design:
@@ -81,6 +84,7 @@ function Get-Active {
   if ($sRun) { return 'stock' }
   if ($nRun) {
     if ($n.PathName -match '\\builds\\([^\\]+)\\tools\\') { return $Matches[1] }
+    if ($n.PathName -match '\\arms\\([^\\]+)\\tools\\') { return 'arm-' + $Matches[1] }
     return 'noah:unknown'
   }
   return 'none'
@@ -226,18 +230,28 @@ try {
     if (-not (Restore-Stock)) { $exitCode = 2 }
   } else {
     if ($Target -notmatch '^[A-Za-z0-9._-]+$') { throw "invalid build id '$Target'" }
-    $dir = Join-Path $NoahBuilds $Target
+    $isArm = $Target -match '^arm-(.+)$'
+    $dir = if ($isArm) { Join-Path (Join-Path $NoahRoot 'arms') $Matches[1] } else { Join-Path $NoahBuilds $Target }
     $exe = Join-Path $dir 'sunshine.exe'
     foreach ($req in 'sunshine.exe', 'tools\sunshinesvc.exe', 'assets\web\index.html', 'build-info.json') {
       if (-not (Test-Path (Join-Path $dir $req))) { throw "build '$Target' is incomplete: missing $req" }
     }
     $cfg = Get-Item (Join-Path $dir 'config') -ErrorAction SilentlyContinue
-    if (-not $cfg) {
-      New-Item -ItemType Junction -Path (Join-Path $dir 'config') -Target $StockConfig | Out-Null
-      $cfg = Get-Item (Join-Path $dir 'config')
-    }
-    if (-not ($cfg.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ($cfg.Target -notcontains $StockConfig)) {
-      throw "$dir\config must be a junction to $StockConfig"
+    if ($isArm) {
+      # A bench arm has its own config directory (sunshine.conf only; the state, apps, keys and
+      # log paths in it point at the stock files). It must never be a link to the stock config.
+      if (-not $cfg -or ($cfg.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+          -not (Test-Path (Join-Path $dir 'config\sunshine.conf')) -or -not (Test-Path (Join-Path $dir 'arm.json'))) {
+        throw "$dir is not a prepared arm (config\sunshine.conf and arm.json in a real directory)"
+      }
+    } else {
+      if (-not $cfg) {
+        New-Item -ItemType Junction -Path (Join-Path $dir 'config') -Target $StockConfig | Out-Null
+        $cfg = Get-Item (Join-Path $dir 'config')
+      }
+      if (-not ($cfg.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ($cfg.Target -notcontains $StockConfig)) {
+        throw "$dir\config must be a junction to $StockConfig"
+      }
     }
     try {
       Stop-Svc $NoahService
