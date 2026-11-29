@@ -111,6 +111,17 @@ def quiet_sample(seconds=10):
     return {"avg": float(avg), "max": float(mx), "sunshine_ws": float(ws), "top": top}
 
 
+def ensure_hold(hours):
+    """Keep the PC powered for `hours`. Only ever extends Metal Bunny's hold: `mb hold`
+    replaces the hold, and Metal Bunny's idle power-off does not see bench activity."""
+    try:
+        until = json.loads((Path.home() / ".local/state/metal-bunny/gamingpc-hold").read_text()).get("until", 0)
+    except (OSError, ValueError):
+        until = 0
+    if until - time.time() < hours * 3600:
+        subprocess.run(["mb", "hold", f"{int(hours + 1)}h"], check=False)
+
+
 def cmd_check(a):
     st = pc_status()
     log(f"PC: windows_ssh={st.get('windows_ssh')} console_user={st.get('console_user')!r} "
@@ -339,8 +350,7 @@ def cmd_run(a):
     sess["local"].mkdir(parents=True)
     n_runs = len(configs) * a.reps * len(arms)
     log(f"session {session}: {n_runs} runs ({len(configs)} configs x {a.reps} reps x {len(arms)} arms)")
-    est_h = n_runs * (a.seconds + 60) / 3600 + 0.5
-    subprocess.run(["mb", "hold", f"{max(2, int(est_h + 1.5))}h"], check=False)
+    ensure_hold(n_runs * (a.seconds + 60) / 3600 + 1.5)
     st = pc_status()
     if st.get("sunshine_streaming") == "True":
         sys.exit("a Sunshine stream is active (the owner may be using the PC); not starting")
@@ -366,6 +376,7 @@ def cmd_run(a):
                 for arm in arms:
                     run_idx += 1
                     remote.lock_heartbeat("service", token)
+                    ensure_hold(2)
                     if arm != current_arm:
                         switch_arm(arm)
                         current_arm = arm
@@ -416,6 +427,7 @@ def cmd_analyze(a):
 
 def cmd_netcal(a):
     """Network-level calibration of every profile (no Sunshine): probe.py in WSL."""
+    ensure_hold(1)
     if not a.functional:
         wait_cpu_heavy_free()
     net_up()
