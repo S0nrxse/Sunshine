@@ -25,3 +25,9 @@ fetch() { # dir repo sha [submodules]
 mkdir -p "$tp"
 fetch moonlight-common-c "$COMMON_C_REPO" "$COMMON_C_SHA" submodules
 fetch moonlight-embedded "$EMBEDDED_REPO" "$EMBEDDED_SHA"
+# Diagnostic variant (CMake -DNOAH_MLC_VARIANT=fix): a copy of the pinned moonlight-common-c with
+# patches/mlc-recovered-shard-length.patch applied. Recreated each time from the pinned tree.
+rm -rf "$tp/moonlight-common-c-fix"
+cp -a "$tp/moonlight-common-c" "$tp/moonlight-common-c-fix"
+git -C "$tp/moonlight-common-c-fix" apply "$here/patches/mlc-recovered-shard-length.patch"
+echo "moonlight-common-c-fix $(git -C "$tp/moonlight-common-c-fix" rev-parse HEAD) + mlc-recovered-shard-length.patch"

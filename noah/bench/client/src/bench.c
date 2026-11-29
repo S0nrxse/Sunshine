@@ -17,6 +17,12 @@
  * network), seconds.csv (one row per second), client.json (configuration and counters),
  * client.log (moonlight-common-c log) and stream_start (epoch microseconds of stream start,
  * which the impairment scheduler uses as t=0).
+ *
+ * Diagnostics (decode-failure investigation): --packet-size, --codec h264 and --no-rfi change
+ * what the client negotiates. When moonlight-common-c is built with FEC_VERBOSE (CMakeLists.txt
+ * does), frames.csv records how many data shards FEC recovered for each frame (fec_shards), and
+ * how many error messages libavcodec logged while decoding it (dec_errs), and the longest run of
+ * zero bytes inside it (zero_run; see interior_zero_run()).
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -65,6 +71,9 @@ typedef struct {
   int result;
   int host_latency_x10;  ///< 1/10 ms; 0 when the host did not report it.
   uint32_t rtp_ts;
+  int fec_shards;  ///< Video data shards FEC recovered in this frame (needs FEC_VERBOSE).
+  int dec_errs;    ///< libavcodec messages at AV_LOG_ERROR or worse while decoding this frame.
+  int zero_run;    ///< Longest run of zero bytes followed by more data (not trailing padding).
 } frame_row;
 
 /** Counters shared between the decoder thread, log callback and sampler. */
@@ -72,13 +81,25 @@ typedef struct {
   long frames_rx, frames_ok, frames_lost, decode_errors;
   long long video_bytes, goodput_bytes;
   long idr_requests, rfi_requests, dr_idr_requests, unrecoverable, fec_recovered, poor_status_events;
+  long fec_frames, dec_err_frames;  ///< Frames with FEC-recovered shards; frames libavcodec logged errors for.
 } counters;
 
 static struct {
-  const char *host, *keydir, *app, *out, *iface;
-  int seconds, bitrate, width, height, fps;
-  bool pair, list, quit_only, quit_at_end;
-} opt = {"10.99.0.1", NULL, NULL, NULL, "bc0", 90, 20000, 1920, 1080, 60, false, false, false, true};
+  const char *host, *keydir, *app, *out, *iface, *codec;
+  int seconds, bitrate, width, height, fps, packet_size;
+  bool pair, list, quit_only, quit_at_end, no_rfi;
+} opt = {"10.99.0.1", NULL, NULL, NULL, "bc0", "hevc", 90, 20000, 1920, 1080, 60, 1392, false, false, false, true, false};
+
+/** Recovered-shard counts by frame number (mod size), filled from the FEC_VERBOSE log line. */
+#define FEC_SLOTS 4096
+static struct {
+  int frame, shards;
+} fec_slot[FEC_SLOTS];
+
+/** libavcodec errors logged during the current submit(); only the decoder thread decodes. */
+static atomic_int cur_dec_errs;
+static atomic_int cur_dec_frame;
+static int cur_zero_run;  ///< interior_zero_run() of the frame in submit(); decoder thread only.
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static counters cnt;
@@ -124,7 +145,17 @@ static void cl_log(const char *fmt, ...) {
   else if (strstr(msg, "Invalidate reference frame request sent")) cnt.rfi_requests++;
   else if (strstr(msg, "Requesting IDR frame on behalf of DR")) cnt.dr_idr_requests++;
   else if (strncmp(msg, "Unrecoverable frame", 19) == 0) cnt.unrecoverable++;
-  else if (strncmp(msg, "Recovered ", 10) == 0) cnt.fec_recovered++;
+  else if (strncmp(msg, "Recovered ", 10) == 0) {
+    int n, f;
+    if (sscanf(msg, "Recovered %d video data shards from frame %d", &n, &f) == 2) {
+      cnt.fec_recovered += n;
+      cnt.fec_frames++;
+      fec_slot[(unsigned) f % FEC_SLOTS].frame = f;
+      fec_slot[(unsigned) f % FEC_SLOTS].shards = n;
+      pthread_mutex_unlock(&lock);
+      return;  // one per recovered frame: counted per frame in frames.csv, not logged
+    }
+  }
   if (logfp) {
     fprintf(logfp, "%.6f %s", t0_us ? (LiGetMicroseconds() - t0_us) / 1e6 : 0.0, msg);
     size_t n = strlen(msg);
@@ -147,6 +178,17 @@ static void cl_terminated(int code) {
   running = 0;
 }
 
+/** libavcodec log callback: count errors against the frame being decoded, log the first few. */
+static void av_cb(void *avcl, int level, const char *fmt, va_list vl) {
+  if (level > AV_LOG_ERROR) return;
+  int n = atomic_fetch_add(&cur_dec_errs, 1);
+  if (n < 3) {
+    char msg[512];
+    vsnprintf(msg, sizeof(msg), fmt, vl);
+    cl_log("bench: libavcodec (frame %d): %s", atomic_load(&cur_dec_frame), msg);
+  }
+}
+
 static frame_row *new_row(void) {
   if (nrows == cap_rows) {
     cap_rows = cap_rows ? cap_rows * 2 : 16384;
@@ -157,8 +199,9 @@ static frame_row *new_row(void) {
 }
 
 static int dr_setup(int fmt, int w, int h, int rate, void *ctx, int flags) {
-  const AVCodec *codec = avcodec_find_decoder_by_name("hevc");
-  if (!(fmt & VIDEO_FORMAT_MASK_H265) || !codec) {
+  bool h264 = !strcmp(opt.codec, "h264");
+  const AVCodec *codec = avcodec_find_decoder_by_name(h264 ? "h264" : "hevc");
+  if (!(fmt & (h264 ? VIDEO_FORMAT_MASK_H264 : VIDEO_FORMAT_MASK_H265)) || !codec) {
     cl_log("bench: unsupported video format 0x%x\n", fmt);
     return -1;
   }
@@ -174,7 +217,8 @@ static int dr_setup(int fmt, int w, int h, int rate, void *ctx, int flags) {
   if (avcodec_open2(dec, codec, NULL) < 0) return -1;
   pkt = av_packet_alloc();
   pic = av_frame_alloc();
-  cl_log("bench: decoder hevc (software), %d slice threads, %dx%d@%d\n", dec->thread_count, w, h, rate);
+  cl_log("bench: decoder %s (software), %d slice threads, %dx%d@%d, video format 0x%x\n", codec->name,
+         dec->thread_count, w, h, rate, fmt);
   return 0;
 }
 
@@ -184,9 +228,31 @@ static void dr_cleanup(void) {
   av_frame_free(&pic);
 }
 
+/**
+ * Longest run of zero bytes that is followed by a nonzero byte. Trailing zero padding (FEC shard
+ * padding) is not counted. An H.264/HEVC Annex B stream has at most 3 zeros in a row (a 4-byte
+ * start code), plus whatever padding the host puts between parameter sets in an IDR frame, so a
+ * long run inside a P frame means bytes were inserted into the bitstream.
+ */
+static int interior_zero_run(const uint8_t *b, size_t n) {
+  int best = 0, run = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (b[i] == 0) {
+      run++;
+    } else {
+      if (run > best) best = run;
+      run = 0;
+    }
+  }
+  return best;
+}
+
 /** Decode one frame; mirrors moonlight-qt FFmpegVideoDecoder::submitDecodeUnit(). */
 static int submit(PDECODE_UNIT du) {
   int status = DR_OK, result;
+  atomic_store(&cur_dec_errs, 0);
+  atomic_store(&cur_dec_frame, du->frameNumber);
+  cur_zero_run = 0;
   if (frames_in == 0 && du->frameType != FRAME_TYPE_IDR) {
     result = FR_REJECT_NON_IDR;
     status = DR_NEED_IDR;
@@ -201,6 +267,7 @@ static int submit(PDECODE_UNIT du) {
       off += e->length;
     }
     memset(dbuf + off, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+    cur_zero_run = interior_zero_run(dbuf, off);
     pkt->data = dbuf;
     pkt->size = (int) off;
     pkt->flags = du->frameType == FRAME_TYPE_IDR ? AV_PKT_FLAG_KEY : 0;
@@ -237,14 +304,20 @@ static int submit(PDECODE_UNIT du) {
   if (last_frame && du->frameNumber > last_frame + 1) {
     for (int f = last_frame + 1; f < du->frameNumber; f++) {
       frame_row *r = new_row();
-      *r = (frame_row) {f, -1, -1, -1, -1, 0, FR_LOST, 0, 0};
+      *r = (frame_row) {f, -1, -1, -1, -1, 0, FR_LOST, 0, 0, 0, 0, 0};
     }
     cnt.frames_lost += du->frameNumber - last_frame - 1;
   }
   if (du->frameNumber > last_frame) last_frame = du->frameNumber;
   frame_row *r = new_row();
+  int fec = fec_slot[(unsigned) du->frameNumber % FEC_SLOTS].frame == du->frameNumber ?
+              fec_slot[(unsigned) du->frameNumber % FEC_SLOTS].shards :
+              0;
+  int errs = atomic_load(&cur_dec_errs);
   *r = (frame_row) {du->frameNumber, du->frameType, rel_us(du->receiveTimeUs), rel_us(du->enqueueTimeUs), done,
-                    du->fullLength, result, du->frameHostProcessingLatency, du->rtpTimestamp};
+                    du->fullLength, result, du->frameHostProcessingLatency, du->rtpTimestamp, fec, errs,
+                    cur_zero_run};
+  if (errs) cnt.dec_err_frames++;
   cnt.frames_rx++;
   cnt.video_bytes += du->fullLength;
   if (result == FR_OK) {
@@ -310,7 +383,8 @@ static void usage(void) {
   fprintf(stderr,
           "usage: noah-bench-client --keydir DIR [--host ADDR] (--pair | --list | --quit |\n"
           "         --app NAME --out DIR [--seconds 90] [--bitrate 20000] [--width 1920]\n"
-          "         [--height 1080] [--fps 60] [--iface bc0] [--no-quit])\n");
+          "         [--height 1080] [--fps 60] [--iface bc0] [--no-quit] [--packet-size 1392]\n"
+          "         [--codec hevc|h264] [--no-rfi])\n");
   exit(2);
 }
 
@@ -332,9 +406,14 @@ static void parse(int argc, char **argv) {
     else if (!strcmp(a, "--list")) opt.list = true;
     else if (!strcmp(a, "--quit")) opt.quit_only = true;
     else if (!strcmp(a, "--no-quit")) opt.quit_at_end = false;
+    else if (!strcmp(a, "--packet-size")) opt.packet_size = atoi(ARG());
+    else if (!strcmp(a, "--codec")) opt.codec = ARG();
+    else if (!strcmp(a, "--no-rfi")) opt.no_rfi = true;
     else usage();
   }
   if (!opt.keydir) usage();
+  if (strcmp(opt.codec, "hevc") && strcmp(opt.codec, "h264")) usage();
+  if (opt.packet_size <= 0) usage();
   if (!opt.pair && !opt.list && !opt.quit_only && (!opt.app || !opt.out)) usage();
 }
 
@@ -355,6 +434,7 @@ int main(int argc, char **argv) {
   signal(SIGTERM, on_signal);
   signal(SIGPIPE, SIG_IGN);
   av_log_set_level(AV_LOG_ERROR);
+  av_log_set_callback(av_cb);
 
   SERVER_DATA server;
   memset(&server, 0, sizeof(server));
@@ -429,10 +509,10 @@ int main(int argc, char **argv) {
   cfg.height = opt.height;
   cfg.fps = opt.fps;
   cfg.bitrate = opt.bitrate;
-  cfg.packetSize = 1392;
+  cfg.packetSize = opt.packet_size;
   cfg.streamingRemotely = STREAM_CFG_LOCAL;
   cfg.audioConfiguration = AUDIO_CONFIGURATION_STEREO;
-  cfg.supportedVideoFormats = VIDEO_FORMAT_H265;
+  cfg.supportedVideoFormats = !strcmp(opt.codec, "h264") ? VIDEO_FORMAT_H264 : VIDEO_FORMAT_H265;
   cfg.encryptionFlags = ENCFLG_ALL;
   cfg.colorSpace = COLORSPACE_REC_709;
   cfg.colorRange = COLOR_RANGE_LIMITED;
@@ -454,8 +534,9 @@ int main(int argc, char **argv) {
   dr.start = dr_start;
   dr.stop = dr_stop;
   dr.cleanup = dr_cleanup;
-  dr.capabilities = CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC | CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1 |
-                    CAPABILITY_PULL_RENDERER;
+  // moonlight-qt's macOS renderer advertises RFI for HEVC and AV1 only, so H.264 runs without RFI.
+  dr.capabilities = CAPABILITY_PULL_RENDERER;
+  if (!opt.no_rfi) dr.capabilities |= CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC | CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1;
 
   int64_t launch_epoch = epoch_us();
   ret = LiStartConnection(&server.serverInfo, &cfg, &cl, &dr, NULL, NULL, 0, NULL, 0);
@@ -533,13 +614,13 @@ int main(int argc, char **argv) {
   int quit_ret = opt.quit_at_end ? gs_quit_app(&server) : GS_OK;
 
   FILE *fr = open_out("frames.csv", "w");
-  fprintf(fr, "frame,type,rx_first_us,rx_done_us,decoded_us,bytes,result,host_latency_ms,rtp_ts\n");
+  fprintf(fr, "frame,type,rx_first_us,rx_done_us,decoded_us,bytes,result,host_latency_ms,rtp_ts,fec_shards,dec_errs,zero_run\n");
   for (size_t i = 0; i < nrows; i++) {
     frame_row *r = &rows[i];
-    fprintf(fr, "%d,%s,%lld,%lld,%lld,%d,%s,%.1f,%u\n", r->frame,
+    fprintf(fr, "%d,%s,%lld,%lld,%lld,%d,%s,%.1f,%u,%d,%d,%d\n", r->frame,
             r->type < 0 ? "" : (r->type == FRAME_TYPE_IDR ? "I" : "P"), (long long) r->rx_first_us,
             (long long) r->rx_done_us, (long long) r->decoded_us, r->bytes, RESULT_NAMES[r->result],
-            r->host_latency_x10 / 10.0, r->rtp_ts);
+            r->host_latency_x10 / 10.0, r->rtp_ts, r->fec_shards, r->dec_errs, r->zero_run);
   }
   fclose(fr);
 
@@ -549,17 +630,20 @@ int main(int argc, char **argv) {
   fprintf(js,
           "{\n  \"client\": \"noah-bench-client\",\n  \"moonlight_common_c\": \"f900dd4767759c7b9d0e93bcea666b55c69ea62f\",\n"
           "  \"libavcodec\": \"%s\",\n  \"host\": \"%s\",\n  \"server_version\": \"%s\",\n  \"app\": \"%s\",\n"
-          "  \"width\": %d, \"height\": %d, \"fps\": %d, \"bitrate_kbps\": %d, \"packet_size\": 1392,\n"
+          "  \"width\": %d, \"height\": %d, \"fps\": %d, \"bitrate_kbps\": %d, \"packet_size\": %d,\n"
+          "  \"codec\": \"%s\", \"rfi_advertised\": %s, \"mlc_variant\": \"%s\",\n"
           "  \"seconds_requested\": %d,\n  \"launch_epoch_us\": %lld,\n  \"t0_epoch_us\": %lld,\n  \"end_epoch_us\": %lld,\n"
           "  \"terminated_code\": %s,\n  \"quit_result\": %d,\n"
           "  \"frames_rx\": %ld, \"frames_ok\": %ld, \"frames_lost\": %ld, \"decode_errors\": %ld,\n"
           "  \"idr_requests\": %ld, \"rfi_requests\": %ld, \"dr_idr_requests\": %ld, \"unrecoverable_logs\": %ld,\n"
-          "  \"fec_recovered_logs\": %ld, \"poor_status_events\": %ld\n}\n",
+          "  \"fec_recovered_logs\": %ld, \"poor_status_events\": %ld,\n"
+          "  \"fec_recovered_frames\": %ld, \"dec_err_frames\": %ld\n}\n",
           av_version_info(), opt.host, server.serverInfo.serverInfoAppVersion, opt.app, opt.width, opt.height,
-          opt.fps, opt.bitrate, opt.seconds, (long long) launch_epoch, (long long) t0_epoch, (long long) end_epoch,
+          opt.fps, opt.bitrate, opt.packet_size, opt.codec, opt.no_rfi ? "false" : "true", NOAH_MLC_VARIANT,
+          opt.seconds, (long long) launch_epoch, (long long) t0_epoch, (long long) end_epoch,
           term_s, quit_ret, cnt.frames_rx, cnt.frames_ok, cnt.frames_lost,
           cnt.decode_errors, cnt.idr_requests, cnt.rfi_requests, cnt.dr_idr_requests, cnt.unrecoverable,
-          cnt.fec_recovered, cnt.poor_status_events);
+          cnt.fec_recovered, cnt.poor_status_events, cnt.fec_frames, cnt.dec_err_frames);
   fclose(js);
   fprintf(stderr, "done: rx=%ld ok=%ld lost=%ld idr=%ld rfi=%ld term=%d quit=%d\n", cnt.frames_rx, cnt.frames_ok,
           cnt.frames_lost, cnt.idr_requests, cnt.rfi_requests, term == INT_MIN ? 0 : term, quit_ret);
