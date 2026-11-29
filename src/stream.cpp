@@ -638,6 +638,53 @@ namespace stream {
   static auto broadcast = safe::make_shared<broadcast_ctx_t>(start_broadcast, end_broadcast);
 
   /**
+   * @brief View `length` bytes of a payload starting at `offset`, if the payload holds them.
+   *
+   * @param payload Received payload.
+   * @param offset Start of the slice.
+   * @param length Length of the slice.
+   * @return The slice, or `std::nullopt` when it would extend past the payload.
+   */
+  std::optional<std::string_view> payload_slice(std::string_view payload, std::size_t offset, std::size_t length) {
+    if (offset > payload.size() || length > payload.size() - offset) {
+      return std::nullopt;
+    }
+    return payload.substr(offset, length);
+  }
+
+  /**
+   * @brief Split a decrypted control message into its type and payload.
+   *
+   * The plaintext starts with the little-endian type and a 16-bit length.
+   *
+   * @param plaintext Decrypted message.
+   * @return Type and payload, or `std::nullopt` when the plaintext is shorter than the header.
+   */
+  std::optional<std::pair<std::uint16_t, std::string_view>> split_encrypted_plaintext(const std::vector<std::uint8_t> &plaintext) {
+    if (plaintext.size() < 4) {
+      return std::nullopt;
+    }
+    std::uint16_t type;
+    std::memcpy(&type, plaintext.data(), sizeof(type));
+    return std::pair {type, std::string_view {reinterpret_cast<const char *>(plaintext.data()) + 4, plaintext.size() - 4}};
+  }
+
+  /**
+   * @brief Read the frame range of an invalidate-reference-frames request.
+   *
+   * @param payload Message payload: first and last frame as 64-bit values.
+   * @return First and last frame, or `std::nullopt` when the payload is shorter than 16 bytes.
+   */
+  std::optional<std::pair<std::int64_t, std::int64_t>> parse_invalidate_ref_frames(std::string_view payload) {
+    std::int64_t frames[2];
+    if (payload.size() < sizeof(frames)) {
+      return std::nullopt;
+    }
+    std::memcpy(frames, payload.data(), sizeof(frames));
+    return std::pair {frames[0], frames[1]};
+  }
+
+  /**
    * @brief Parse a control message from an ENet packet.
    *
    * @param packet ENet packet containing the control message type and payload.
@@ -1223,9 +1270,12 @@ namespace stream {
     });
 
     server->map(packetTypes[IDX_INVALIDATE_REF_FRAMES], [&](session_t *session, const std::string_view &payload) {
-      auto frames = (std::int64_t *) payload.data();
-      auto firstFrame = frames[0];
-      auto lastFrame = frames[1];
+      const auto frames = parse_invalidate_ref_frames(payload);
+      if (!frames) {
+        BOOST_LOG(warning) << "Control: Runt packet"sv;
+        return;
+      }
+      auto [firstFrame, lastFrame] = *frames;
 
       BOOST_LOG(debug)
         << "type [IDX_INVALIDATE_REF_FRAMES]"sv << std::endl
@@ -1251,8 +1301,19 @@ namespace stream {
     server->map(packetTypes[IDX_INPUT_DATA], [&](session_t *session, const std::string_view &payload) {
       BOOST_LOG(debug) << "type [IDX_INPUT_DATA]"sv;
 
-      auto tagged_cipher_length = util::endian::big(*(int32_t *) payload.data());
-      std::string_view tagged_cipher {payload.data() + sizeof(tagged_cipher_length), (size_t) tagged_cipher_length};
+      std::int32_t tagged_cipher_length = 0;
+      if (payload.size() < sizeof(tagged_cipher_length)) {
+        BOOST_LOG(warning) << "Control: Runt packet"sv;
+        return;
+      }
+      std::memcpy(&tagged_cipher_length, payload.data(), sizeof(tagged_cipher_length));
+      tagged_cipher_length = util::endian::big(tagged_cipher_length);
+      const auto tagged_cipher_view = tagged_cipher_length < 0 ? std::nullopt : payload_slice(payload, sizeof(tagged_cipher_length), (size_t) tagged_cipher_length);
+      if (!tagged_cipher_view) {
+        BOOST_LOG(warning) << "Control: Runt packet"sv;
+        return;
+      }
+      std::string_view tagged_cipher = *tagged_cipher_view;
 
       std::vector<uint8_t> plaintext;
 
@@ -1277,6 +1338,11 @@ namespace stream {
     server->map(packetTypes[IDX_ENCRYPTED], [server](session_t *session, const std::string_view &payload) {
       BOOST_LOG(verbose) << "type [IDX_ENCRYPTED]"sv;
 
+      // length and seq must be present, and length must not run past the packet
+      if (payload.size() < sizeof(control_encrypted_t) - sizeof(std::uint16_t)) {
+        BOOST_LOG(warning) << "Control: Runt packet"sv;
+        return;
+      }
       auto header = (control_encrypted_p) (payload.data() - 2);
 
       auto length = util::endian::little(header->length);
@@ -1288,7 +1354,12 @@ namespace stream {
       }
 
       auto tagged_cipher_length = length - 4;
-      std::string_view tagged_cipher {(char *) header->payload(), (size_t) tagged_cipher_length};
+      const auto tagged_cipher_view = payload_slice(payload, sizeof(control_encrypted_t) - sizeof(std::uint16_t), (size_t) tagged_cipher_length);
+      if (!tagged_cipher_view) {
+        BOOST_LOG(warning) << "Control: Runt packet"sv;
+        return;
+      }
+      std::string_view tagged_cipher = *tagged_cipher_view;
 
       auto &cipher = session->control.cipher;
       auto &iv = session->control.incoming_iv;
@@ -1322,8 +1393,12 @@ namespace stream {
         return;
       }
 
-      auto type = *(std::uint16_t *) plaintext.data();
-      std::string_view next_payload {(char *) plaintext.data() + 4, plaintext.size() - 4};
+      const auto message = split_encrypted_plaintext(plaintext);
+      if (!message) {
+        BOOST_LOG(warning) << "Control: Runt packet"sv;
+        return;
+      }
+      auto [type, next_payload] = *message;
 
       if (type == packetTypes[IDX_ENCRYPTED]) {
         BOOST_LOG(error) << "Bad packet type [IDX_ENCRYPTED] found"sv;
