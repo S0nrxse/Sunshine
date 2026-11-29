@@ -5,6 +5,7 @@
     run.py check                     PC power, console user, locks, quiet sample, pairing
     run.py pair                      pair the bench client (PIN entered through Sunshine's web API)
     run.py run --arms stock[,ID] --profiles P0,...,P5 --reps 3 [--functional]
+    run.py netcal [--profiles ...]   network-level calibration of the profiles (no Sunshine)
     run.py analyze SESSION_DIR       recompute summaries and the report
     run.py cleanup                   emergency restore (app entry, apps.json, qdiscs, lock)
 
@@ -341,6 +342,8 @@ def cmd_run(a):
     est_h = n_runs * (a.seconds + 60) / 3600 + 0.5
     subprocess.run(["mb", "hold", f"{max(2, int(est_h + 1.5))}h"], check=False)
     st = pc_status()
+    if st.get("sunshine_streaming") == "True":
+        sys.exit("a Sunshine stream is active (the owner may be using the PC); not starting")
     if st.get("console_user") in ("", None) and not a.app:
         log("WARNING: no user is logged in at the PC console; Sunshine cannot launch the workload app "
             "(src/platform/windows/misc.cpp refuses to launch without a user token)")
@@ -411,6 +414,39 @@ def cmd_analyze(a):
     print(analyze.report(d, summaries, meta, meta["arms"]))
 
 
+def cmd_netcal(a):
+    """Network-level calibration of every profile (no Sunshine): probe.py in WSL."""
+    if not a.functional:
+        wait_cpu_heavy_free()
+    net_up()
+    rows = []
+    for prof in a.profiles.split(","):
+        secs = 70 if prof == "P4" else a.seconds
+        out = remote.wsl(f"cd {WSL_BENCH} && sudo python3 -I netns/probe.py profiles/{prof}.json --seconds {secs} "
+                         f"--mbps {a.mbps} 2>/tmp/noah-bench-probe.err; tail -1 /tmp/noah-bench-probe.err",
+                         timeout=secs + 120)
+        lines = out.strip().splitlines()
+        res = json.loads(lines[0])
+        res["scheduler"] = lines[-1].split(" ", 1)[1] if len(lines) > 1 else ""
+        rows.append(res)
+        log(json.dumps(res))
+    hdr = ("| Profile | Loss % | Loss bursts (median / p90 ms) | One-way delay p50 / p95 / p99 ms (sd) | "
+           "100 ms windows with a spike | RTT p50 / p95 ms (sd) | Delivered Mbps per 10 s |")
+    lines = [hdr, "|---|---|---|---|---|---|---|"]
+    for x in rows:
+        lines.append(f"| {x['profile']} | {x['loss_pct']} | {x['loss_bursts']} "
+                     f"({x['loss_burst_ms_median']} / {x['loss_burst_ms_p90']}) | {x['owd_ms_p50']} / {x['owd_ms_p95']} / "
+                     f"{x['owd_ms_p99']} ({x['owd_ms_sd']}) | {x['spike_windows_pct']}% | {x['rtt_ms_p50']} / "
+                     f"{x['rtt_ms_p95']} ({x['rtt_ms_sd']}) | {', '.join(str(v) for v in x['delivered_mbps_per_10s'])} |")
+    text = "\n".join(lines) + "\n"
+    print(text)
+    d = LOCAL_RESULTS / f"netcal-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    d.mkdir(parents=True)
+    (d / "netcal.json").write_text(json.dumps(rows, indent=1))
+    (d / "netcal.md").write_text(text)
+    log(f"saved {d}")
+
+
 def cmd_cleanup(a):
     remote.wsl(f"sudo python3 -I {WSL_BENCH}/netns/impair.py clear", check=False)
     remote.wsl("sudo pkill -f '[n]oah-bench-client'", check=False)
@@ -437,13 +473,18 @@ def main():
     s.add_argument("--retries", type=int, default=1, help="extra attempts for an invalid run")
     s.add_argument("--functional", action="store_true", help="unmeasured: ignore cpu-heavy and quiet checks")
     s.add_argument("--app", help="stream this existing app instead of installing the workload app")
+    s = sub.add_parser("netcal")
+    s.add_argument("--profiles", default="P0,P1,P2,P3,P4,P5")
+    s.add_argument("--seconds", type=int, default=60)
+    s.add_argument("--mbps", type=float, default=20)
+    s.add_argument("--functional", action="store_true")
     s = sub.add_parser("analyze")
     s.add_argument("session")
     s = sub.add_parser("cleanup")
     s.add_argument("--backup", help=r"apps.json backup to restore (D:\sunshine-noah\bench\backup\...)")
     s.add_argument("--down", action="store_true", help="also remove the bench namespaces and relays")
     a = p.parse_args()
-    {"sync": cmd_sync, "check": cmd_check, "pair": cmd_pair, "run": cmd_run, "analyze": cmd_analyze,
+    {"sync": cmd_sync, "check": cmd_check, "pair": cmd_pair, "run": cmd_run, "analyze": cmd_analyze, "netcal": cmd_netcal,
      "cleanup": cmd_cleanup}[a.cmd](a)
 
 

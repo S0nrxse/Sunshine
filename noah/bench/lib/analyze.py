@@ -119,6 +119,13 @@ def run_summary(run_dir, profile, meta):
         edge = [g for g in (ok_t[0] - warm * 1000.0, dur * 1000.0 - ok_t[-1]) if g > STALL_GAP_MS]
     stalls = [g for g in gaps if g > STALL_GAP_MS] + edge
     hl = [float(f["host_latency_ms"]) for f in ok if float(f["host_latency_ms"]) > 0]
+    # Host (RTP, 90 kHz) seconds per client (WSL CLOCK_MONOTONIC_RAW) second; ~1.0 when sane.
+    clock_ratio = None
+    if len(ok) > 2:
+        a_, b_ = ok[0], ok[-1]
+        dc = (int(b_["rx_done_us"]) - int(a_["rx_done_us"])) / 1e6
+        dr = ((int(b_["rtp_ts"]) - int(a_["rtp_ts"])) % 2**32) / 90000
+        clock_ratio = dr / dc if dc > 0 else None
     mins = win_s / 60.0
     out.update({
         "delivered_fps": r(len(ok) / win_s),
@@ -137,6 +144,7 @@ def run_summary(run_dir, profile, meta):
         "host_latency_median_ms": r(pct(hl, 50), 2),
         "host_latency_p95_ms": r(pct(hl, 95), 2),
         "idr_frames_received": sum(1 for f in ok if f["type"] == "I"),
+        "clock_ratio_host_per_client": r(clock_ratio, 5),
     })
 
     # --- per-second

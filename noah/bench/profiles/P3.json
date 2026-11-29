@@ -17,7 +17,8 @@
     "mean_bad_ms": 80,
     "min_bad_ms": 10,
     "max_bad_ms": 300,
-    "mean_good_ms": 2053
+    "mean_good_ms": 1880,
+    "calibration": "mean_good_ms tuned 2026-11-28 so this seed's timeline loses 3.0% of packets in the 10-90 s window"
   },
   "cap_down_mbps": 30,
   "cap_up_mbps": 30,

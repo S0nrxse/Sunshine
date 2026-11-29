@@ -473,8 +473,12 @@ int main(int argc, char **argv) {
     char tmp[PATH_MAX], fin[PATH_MAX];
     snprintf(tmp, sizeof(tmp), "%s/stream_start.tmp", opt.out);
     snprintf(fin, sizeof(fin), "%s/stream_start", opt.out);
+    struct timespec mono;
+    clock_gettime(CLOCK_MONOTONIC, &mono);
     FILE *f = fopen(tmp, "w");
-    fprintf(f, "%lld\n", (long long) t0_epoch);
+    // "<epoch us> <CLOCK_MONOTONIC us>": WSL steps CLOCK_REALTIME by up to ~1 s every ~32 s,
+    // so the impairment scheduler runs on CLOCK_MONOTONIC.
+    fprintf(f, "%lld %lld\n", (long long) t0_epoch, (long long) mono.tv_sec * 1000000 + mono.tv_nsec / 1000);
     fclose(f);
     rename(tmp, fin);
   }

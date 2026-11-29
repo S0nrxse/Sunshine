@@ -349,31 +349,33 @@ def cmd_run(a):
         w.writerow([t, "", int(time.time() * 1000), d, s, line])
         i += 1
     out.flush()
-    deadline = time.time() + a.wait
+    deadline = time.monotonic() + a.wait
     while not os.path.exists(a.t0_file):
-        if time.time() > deadline:
+        if time.monotonic() > deadline:
             log("no stream start; giving up")
             batch.close()
             clear()
             return 1
         time.sleep(0.005)
+    # stream_start holds "<epoch us> <CLOCK_MONOTONIC us>". WSL steps CLOCK_REALTIME by up to
+    # ~1 s every ~32 s (measured 2026-11-28), so scheduling uses CLOCK_MONOTONIC only.
     with open(a.t0_file) as f:
-        t0 = int(f.read().strip()) / 1e6
-    log(f"{prof['id']}: t0={t0:.3f}, {len(events) - i} scheduled events")
+        t0 = int(f.read().split()[1]) / 1e6
+    log(f"{prof['id']}: t0(mono)={t0:.3f}, {len(events) - i} scheduled events")
     late = []
     for t, d, s, args in events[i:]:
         target = t0 + t
         while True:
-            now = time.time()
+            now = time.monotonic()
             if now >= target:
                 break
             time.sleep(min(target - now, 0.05) if target - now > 0.002 else 0)
         line = set_stage(d, s, args, batch, present)
-        now = time.time()
+        now = time.monotonic()
         late.append((now - target) * 1000)
-        w.writerow([t, f"{now - t0:.4f}", int(now * 1000), d, s, line])
+        w.writerow([t, f"{now - t0:.4f}", int(time.time() * 1000), d, s, line])
     end = t0 + a.duration
-    while time.time() < end:
+    while time.monotonic() < end:
         time.sleep(0.05)
     batch.close()
     out.close()

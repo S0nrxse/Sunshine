@@ -5,8 +5,8 @@
 
 Applies the profile with impair.py (t=0 = probe start), sends a paced UDP stream from the root
 namespace (10.99.0.1) to the client namespace (10.99.1.2) over the down path, and pings the
-up+down path every 10 ms. Sender and receiver share the WSL kernel clock, so one-way delay is
-exact. Prints JSON: loss %, loss-burst durations, one-way delay percentiles, fraction of 100 ms
+up+down path every 10 ms. Sender and receiver share the WSL kernel's CLOCK_MONOTONIC, so
+one-way delay is exact. (Not CLOCK_REALTIME: WSL steps it by up to ~1 s every ~32 s.) Prints JSON: loss %, loss-burst durations, one-way delay percentiles, fraction of 100 ms
 windows with a delay spike, RTT percentiles, and delivered Mbps per 10 s phase.
 """
 import argparse
@@ -40,14 +40,14 @@ def receiver(seconds, out):
     s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 << 20)
     s.bind(("10.99.1.2", PORT))
     s.settimeout(1.0)
-    end = time.time() + seconds
+    end = time.monotonic() + seconds
     rows = []
-    while time.time() < end:
+    while time.monotonic() < end:
         try:
             data = s.recv(65536)
         except socket.timeout:
             continue
-        now = time.time()
+        now = time.monotonic()
         seq, sent = struct.unpack("!Qd", data[:16])
         rows.append((seq, sent, now))
     with open(out, "w") as f:
@@ -62,11 +62,11 @@ def sender(seconds, mbps, size, t0):
     for i in range(n):
         target = t0 + i / pps
         while True:
-            d = target - time.time()
+            d = target - time.monotonic()
             if d <= 0:
                 break
             time.sleep(d if d > 0.002 else 0)
-        s.sendto(struct.pack("!Qd", i, time.time()) + pad, ("10.99.1.2", PORT))
+        s.sendto(struct.pack("!Qd", i, time.monotonic()) + pad, ("10.99.1.2", PORT))
     return n
 
 
@@ -95,9 +95,9 @@ def main():
     ping = subprocess.Popen(["ip", "netns", "exec", "bench-c", "ping", "-D", "-i", "0.01", "-w", str(int(a.seconds)),
                              "10.99.0.1"], stdout=subprocess.PIPE, text=True)
     time.sleep(0.5)
-    t0 = time.time() + 0.2
+    t0 = time.monotonic() + 0.2
     with open(t0file + ".tmp", "w") as f:
-        f.write(str(int(t0 * 1e6)))
+        f.write(f"{int((time.time() + 0.2) * 1e6)} {int(t0 * 1e6)}")
     os.replace(t0file + ".tmp", t0file)
     sent = sender(a.seconds, a.mbps, a.size, t0)
     rcv.wait()
