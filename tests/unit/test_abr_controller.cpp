@@ -9,9 +9,11 @@
 
 // standard includes
 #include <algorithm>
+#include <functional>
 #include <memory>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 // local includes
@@ -66,7 +68,218 @@ namespace {
     };
   }
 
+  /**
+   * @brief Feeds a controller hand-made ticks (no simulator), 100 ms apart.
+   */
+  struct feeder_t {
+    abr::controller_t controller {owner_params(), 0};  ///< Controller under test.
+    std::int64_t now = 0;  ///< Time of the last tick.
+
+    /**
+     * @brief Run one tick.
+     *
+     * @param rtt Raw RTT sample (also used as srtt unless given).
+     * @param lost Packets reported lost on this tick (of 160 sent).
+     * @param srtt Smoothed RTT, or 0 to use `rtt`.
+     * @return Decision.
+     */
+    abr::decision_t tick(std::uint32_t rtt, std::uint32_t lost = 0, std::uint32_t srtt = 0) {
+      now += 100;
+      abr::tick_input_t input;
+      input.now_ms = now;
+      input.packets_sent = 160;
+      input.bytes_sent = 160 * 1292;
+      input.packets_lost = lost;
+      input.blocks_reported = lost ? 1 : 0;
+      input.rtt_valid = true;
+      input.rtt_sample_ms = rtt;
+      input.srtt_ms = srtt ? srtt : rtt;
+      input.rttvar_ms = 2;
+      return controller.update(input);
+    }
+
+    /**
+     * @brief Run clean ticks at a 30 ms RTT until a time.
+     *
+     * @param until End time.
+     * @return Last decision.
+     */
+    abr::decision_t clean_until(std::int64_t until) {
+      abr::decision_t d;
+      while (now < until) {
+        d = tick(30);
+      }
+      return d;
+    }
+  };
+
+  /**
+   * @brief Link with time-dependent random loss and no bottleneck.
+   *
+   * @param loss Loss probability at a time.
+   * @return Link.
+   */
+  link_t loss_link(std::function<double(std::int64_t)> loss) {
+    link_t link;
+    link.random_loss = [loss = std::move(loss)](std::int64_t t, std::mt19937 &) {
+      return loss(t);
+    };
+    return link;
+  }
+
+  /**
+   * @brief Times at which FEC went down, and to what.
+   *
+   * @param sim Finished simulation.
+   * @param from Start time.
+   * @return Pairs of time and new FEC percentage.
+   */
+  std::vector<std::pair<std::int64_t, int>> fec_decreases(const simulator_t &sim, std::int64_t from) {
+    std::vector<std::pair<std::int64_t, int>> out;
+    int previous = -1;
+    for (const auto &step : sim.history) {
+      if (step.t >= from && previous >= 0 && step.decision.fec_percentage < previous) {
+        out.emplace_back(step.t, step.decision.fec_percentage);
+      }
+      previous = step.decision.fec_percentage;
+    }
+    return out;
+  }
+
 }  // namespace
+
+TEST(AbrControllerTests, LossReportedAfterTheQueueDrainsIsCongestionLoss) {
+  feeder_t f;
+  // The starting FEC (20%) settles at the minimum on a clean link
+  ASSERT_EQ(f.clean_until(12'000).fec_percentage, 10);
+
+  // 3 s of congestion: 150 ms of queue, a third of the packets lost
+  for (int i = 0; i < 30; ++i) {
+    f.tick(180, 50);
+  }
+  // The queue drains in one tick, but loss reports keep arriving: one report batch plus one
+  // RTT, here srtt 120 ms -> hangover 120 + 100 + 100 = 320 ms after the last queueing tick
+  for (int i = 0; i < 3; ++i) {
+    const auto d = f.tick(30, 50, 120);
+    EXPECT_EQ(d.fec_percentage, 10) << "t=" << f.now;
+    EXPECT_LT(d.signals.loss_envelope, 0.001) << "t=" << f.now;
+  }
+  // The windowed loss ratio still holds the congestion loss, and must not size FEC either
+  for (int i = 0; i < 5; ++i) {
+    EXPECT_EQ(f.tick(30, 0, 120).fec_percentage, 10) << "t=" << f.now;
+  }
+
+  // Loss well after the hangover is random loss again: FEC reacts within one tick
+  // (40 of the window's 800 packets)
+  const auto d = f.tick(30, 40, 30);
+  EXPECT_GT(d.fec_percentage, 10);
+  EXPECT_NEAR(d.signals.loss_envelope, 0.05, 0.001);
+}
+
+TEST(AbrControllerTests, LossReportedAsTheQueueBuildsIsCongestionLoss) {
+  feeder_t f;
+  ASSERT_EQ(f.clean_until(12'000).fec_percentage, 10);
+
+  // The first tick with a full queue: the raw sample shows it, the 200 ms minimum does not yet
+  const auto onset = f.tick(180, 50);
+  EXPECT_LT(onset.signals.queue_delay_ms, 15.0);
+  EXPECT_EQ(onset.fec_percentage, 10);
+  EXPECT_LT(onset.signals.loss_envelope, 0.001);
+  const auto next = f.tick(180, 50);
+  EXPECT_GE(next.signals.queue_delay_ms, 15.0);
+  EXPECT_EQ(next.fec_percentage, 10);
+}
+
+TEST(AbrControllerTests, FecReleasesSoonAfterALossBurst) {
+  // One 200 ms burst of 20% random loss
+  simulator_t sim {owner_params(), loss_link([](std::int64_t t) {
+                     return (t > 12'000 && t <= 12'200) ? 0.2 : 0.0;
+                   }),
+                   5};
+  sim.run(30'000);
+
+  const auto up = sim.first_time(12'000, [](const auto &s) {
+    return s.decision.fec_percentage > 10;
+  });
+  ASSERT_GE(up, 0);
+  EXPECT_LE(up - 12'000, 400);
+
+  // Clean for the 3 s minimum, then one quantum per loss window plus hangover
+  // (500 + 30 + 100 + 100 ms), never back up
+  const auto downs = fec_decreases(sim, 12'000);
+  ASSERT_FALSE(downs.empty());
+  EXPECT_GE(downs.front().first - 12'300, 3'000);
+  EXPECT_LE(downs.front().first - 12'300, 3'900);
+  for (std::size_t i = 0; i < downs.size(); ++i) {
+    const int before = i == 0 ? sim.history[downs[i].first / simulator_t::tick_ms - 2].decision.fec_percentage : downs[i - 1].second;
+    EXPECT_EQ(before - downs[i].second, 5) << "step " << i;
+    if (i > 0) {
+      EXPECT_GE(downs[i].first - downs[i - 1].first, 700) << "step " << i;
+    }
+  }
+  EXPECT_EQ(downs.back().second, 10);
+  EXPECT_LE(downs.back().first - 12'300, 8'000);
+  int ups = 0;
+  for (const auto &step : sim.history) {
+    ups += (step.t > up && step.decision.fec_changed && step.decision.fec_percentage > 10 &&
+            step.decision.fec_percentage > sim.history[step.t / simulator_t::tick_ms - 2].decision.fec_percentage) ?
+             1 :
+             0;
+  }
+  EXPECT_EQ(ups, 0);
+}
+
+TEST(AbrControllerTests, FecHoldsAcrossTheGapsOfSustainedBurstLoss) {
+  // Wi-Fi-like: a 200 ms burst of 30% loss every 2 s (P3's mean clean gap is 1.9 s) for 40 s
+  simulator_t sim {owner_params(), loss_link([](std::int64_t t) {
+                     return (t >= 12'000 && t < 52'000 && t % 2'000 < 200) ? 0.3 : 0.0;
+                   }),
+                   5};
+  sim.run(70'000);
+
+  const auto up = sim.first_time(12'000, [](const auto &s) {
+    return s.decision.fec_percentage > 10;
+  });
+  ASSERT_GE(up, 0);
+  // No release between bursts
+  const auto downs = fec_decreases(sim, up);
+  for (const auto &[t, fec] : downs) {
+    EXPECT_GE(t, 52'000) << "FEC fell to " << fec << " at t=" << t;
+  }
+  // After the last burst it releases, once clean for the 3 s minimum (2 x the ~1.4 s clean
+  // gaps between bursts is less)
+  ASSERT_FALSE(downs.empty());
+  EXPECT_GE(downs.front().first - 50'300, 3'000);
+  EXPECT_EQ(sim.history.back().decision.fec_percentage, 10);
+}
+
+TEST(AbrControllerTests, FecHoldLengthensAfterAGapLongerThanTheMinimum) {
+  // Bursts 1.5 s apart, one 5 s gap, then bursts 4 s apart: at most one partial release
+  // (in the 5 s gap); after it the hold is 2 x 5 s, so the 4 s gaps release nothing
+  const std::vector<std::int64_t> bursts {12'000, 13'500, 15'000, 20'000, 24'000, 28'000, 32'000, 36'000};
+  simulator_t sim {owner_params(), loss_link([bursts](std::int64_t t) {
+                     for (const auto b : bursts) {
+                       if (t >= b && t < b + 200) {
+                         return 0.3;
+                       }
+                     }
+                     return 0.0;
+                   }),
+                   5};
+  sim.run(40'000);
+
+  const auto downs = fec_decreases(sim, 12'000);
+  int in_long_gap = 0;
+  for (const auto &[t, fec] : downs) {
+    if (t > 15'200 && t < 20'000) {
+      ++in_long_gap;
+    } else {
+      ADD_FAILURE() << "FEC fell to " << fec << " at t=" << t;
+    }
+  }
+  EXPECT_LE(in_long_gap, 2);
+  EXPECT_GT(sim.history.back().decision.fec_percentage, 10);
+}
 
 TEST(AbrControllerTests, StartsAtCeilingWithConfiguredFec) {
   const abr::controller_t controller {owner_params(), 0};
@@ -300,13 +513,24 @@ TEST(AbrControllerTests, QueueDrainWithBunchedAcksKeepsBaseRttAndRecovers) {
   ASSERT_GE(drained, 0);
   EXPECT_LE(drained - 50'000, 300);
 
-  // The wire budget ramps back to the ceiling. The encoder bitrate then waits for the FEC
-  // release (the loss reported during the drop raised FEC to 40%, which holds for 10 s).
+  // The wire budget ramps back to the ceiling, and so does the encoder bitrate: the loss
+  // reported during and right after the drop is congestion loss and must not raise FEC
   const auto recovered = sim.first_time(50'000, [&](const auto &s) {
     return s.decision.wire_budget_kbps >= 0.9 * sim.controller.wire_max_kbps();
   });
   ASSERT_GE(recovered, 0);
   EXPECT_LE(recovered - 50'000, 5'000);
+  const auto video = sim.first_time(50'000, [](const auto &s) {
+    return s.decision.bitrate_kbps >= 0.9 * ceiling_kbps;
+  });
+  ASSERT_GE(video, 0);
+  EXPECT_LE(video - 50'000, 5'000);
+  // FEC stays at the minimum the whole time after the starting FEC is released at 10 s
+  for (const auto &step : sim.history) {
+    if (step.t >= 10'500) {
+      ASSERT_EQ(step.decision.fec_percentage, 10) << "t=" << step.t;
+    }
+  }
   EXPECT_EQ(sim.history.back().decision.bitrate_kbps, ceiling_kbps);
   EXPECT_TRUE(budget_and_bounds_held(sim));
 }

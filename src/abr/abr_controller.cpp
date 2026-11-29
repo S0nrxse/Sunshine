@@ -142,6 +142,7 @@ namespace abr {
     const auto &tuning = params_.tuning;
     const auto now = input.now_ms;
 
+    raw_queue_ms_ = 0.0;
     if (input.rtt_valid) {
       auto sample = input.rtt_sample_ms ? input.rtt_sample_ms : input.srtt_ms;
 
@@ -192,6 +193,8 @@ namespace abr {
     signals.short_rtt_ms = short_min;
     signals.base_rtt_ms = base;
     signals.queue_delay_ms = short_min > base ? static_cast<double>(short_min - base) : 0.0;
+    const auto latest = input.rtt_valid ? rtt_short_.back().rtt : 0;
+    raw_queue_ms_ = latest > base ? static_cast<double>(latest - base) : 0.0;
 
     // Delay gradient: how fast the queue grows. If the queue grows at g ms per ms while
     // we send at rate S, the bottleneck drains at about S / (1 + g).
@@ -391,43 +394,112 @@ namespace abr {
     return action_e::increase;
   }
 
-  bool controller_t::update_fec(std::int64_t now, signals_t &signals) {
+  int controller_t::fec_target(double loss, int cap) const {
     const auto &tuning = params_.tuning;
+    const double scaled = std::min(tuning.fec_loss_margin * loss, tuning.fec_loss_cap);
+    const double raw = 100.0 * scaled / (1.0 - scaled);
+    const int quantum = std::max(1, tuning.fec_quantum);
+    const int target = static_cast<int>(std::ceil(raw / quantum - 1e-9)) * quantum;
+    return std::clamp(target, params_.fec_min, cap);
+  }
+
+  bool controller_t::update_fec(const tick_input_t &input, signals_t &signals) {
+    const auto &tuning = params_.tuning;
+    const auto now = input.now_ms;
     const auto cap = fec_cap();
     const auto previous = fec_;
+    const int quantum = std::max(1, tuning.fec_quantum);
 
-    // Loss envelope for FEC sizing. Loss that comes with queueing delay is congestion,
-    // which the bitrate controller handles; more FEC would only take bitrate from video.
+    // Attribute this tick's loss reports. A report arrives up to one report batch plus one
+    // RTT after the loss, and is consumed on the next tick, so loss reported that long after
+    // the queue fell is still congestion loss. At the onset the filtered queue lags the raw
+    // RTT sample (short-window minimum), while the overflow loss is already being reported.
+    const double queueing_level = tuning.delay_threshold_ms / 2.0;
+    const auto tick = std::max<std::int64_t>(0, now - last_ms_);
+    const auto hangover = (input.rtt_valid ? static_cast<std::int64_t>(input.srtt_ms) : 0) + tuning.fec_report_interval_ms + tick;
+    if (signals.queue_delay_ms >= queueing_level) {
+      last_queueing_ = now;
+    }
+    const bool congestion = signals.queue_delay_ms >= queueing_level || raw_queue_ms_ >= queueing_level ||
+                            (last_queueing_ >= 0 && now - last_queueing_ <= hangover);
+    if (!samples_.empty()) {
+      samples_.back().congestion = congestion;
+    }
+
+    // Random (non-congestion) loss ratio over the loss window
+    std::uint64_t sent = 0;
+    std::uint64_t lost = 0;
+    std::uint64_t random_lost = 0;
+    for (const auto &sample : samples_) {
+      sent += sample.sent;
+      lost += sample.lost;
+      random_lost += sample.congestion ? 0 : sample.lost;
+    }
+    const auto denominator = std::max(sent, lost);
+    const double random_loss = denominator ? static_cast<double>(random_lost) / static_cast<double>(denominator) : 0.0;
+    random_loss_history_.emplace_back(now, random_loss);
+    while (!random_loss_history_.empty() && random_loss_history_.front().first <= now - tuning.fec_down_hold_ms) {
+      random_loss_history_.pop_front();
+    }
+
+    // Loss envelope for FEC sizing. Congestion loss is the bitrate controller's job; more FEC
+    // would only take bitrate from video.
     const auto dt = std::max<std::int64_t>(0, now - last_ms_);
     const double decay = std::pow(0.5, static_cast<double>(dt) / static_cast<double>(std::max<std::int64_t>(1, tuning.fec_loss_halflife_ms)));
-    loss_envelope_ *= decay;
-    if (signals.queue_delay_ms < tuning.delay_threshold_ms / 2.0) {
-      loss_envelope_ = std::max(loss_envelope_, signals.loss_ratio);
-    }
-    signals.loss_envelope = loss_envelope_;
+    loss_envelope_ = std::max(loss_envelope_ * decay, random_loss);
 
     if (fec_ > cap) {
       fec_ = cap;
     }
 
     if (params_.fec_min < cap) {
-      const double scaled = std::min(tuning.fec_loss_margin * loss_envelope_, tuning.fec_loss_cap);
-      const double raw = 100.0 * scaled / (1.0 - scaled);
-      const int quantum = std::max(1, tuning.fec_quantum);
-      int target = static_cast<int>(std::ceil(raw / quantum - 1e-9)) * quantum;
-      target = std::clamp(target, params_.fec_min, cap);
+      // Clean gaps between ticks whose random loss needs more than the minimum FEC
+      if (fec_target(random_loss, cap) > params_.fec_min) {
+        if (last_fec_dirty_ >= 0 && fec_episode_) {
+          fec_longest_gap_ = std::max(fec_longest_gap_, now - last_fec_dirty_);
+        }
+        last_fec_dirty_ = now;
+      }
+
+      const int target = fec_target(loss_envelope_, cap);
+      const auto release_clean = std::max<std::int64_t>(tuning.fec_release_clean_ms, static_cast<std::int64_t>(tuning.fec_release_gap_factor * static_cast<double>(fec_longest_gap_)));
+      const auto release_step = tuning.loss_window_ms + hangover;
 
       if (target > fec_ && (last_fec_change_ < 0 || now - last_fec_change_ >= tuning.fec_up_interval_ms)) {
         fec_ = target;
+        fec_episode_ = true;
         last_fec_up_ = now;
+        last_fec_change_ = now;
+      } else if (fec_episode_ && fec_ > params_.fec_min && last_fec_dirty_ >= 0 && now - last_fec_dirty_ >= release_clean &&
+                 now - last_fec_change_ >= release_step) {
+        // The episode is over: step down one quantum per loss window, so returning loss stops
+        // the release at the level it needs. The envelope keeps only what the new level covers.
+        fec_ = std::max(params_.fec_min, fec_ - quantum);
+        const double covered = static_cast<double>(fec_) / (100.0 + fec_) / tuning.fec_loss_margin;
+        loss_envelope_ = std::min(loss_envelope_, covered * (1.0 - 1e-6));
         last_fec_change_ = now;
       } else if (target < fec_ &&
                  (last_fec_up_ < 0 || now - last_fec_up_ >= tuning.fec_down_hold_ms) &&
                  (last_fec_change_ < 0 || now - last_fec_change_ >= tuning.fec_down_interval_ms)) {
-        fec_ = target;
-        last_fec_change_ = now;
+        int floor = params_.fec_min;
+        if (fec_episode_) {
+          double peak = 0.0;
+          for (const auto &[t, ratio] : random_loss_history_) {
+            peak = std::max(peak, ratio);
+          }
+          floor = fec_target(peak, cap);
+        }
+        if (std::max(target, floor) < fec_) {
+          fec_ = std::max(target, floor);
+          last_fec_change_ = now;
+        }
+      }
+      if (fec_ <= params_.fec_min) {
+        fec_episode_ = false;
+        fec_longest_gap_ = 0;
       }
     }
+    signals.loss_envelope = loss_envelope_;
 
     return fec_ != previous;
   }
@@ -439,7 +511,7 @@ namespace abr {
     update_loss(input, signals);
     update_rtt(input, signals);
     decision.action = update_wire(input, signals);
-    decision.fec_changed = update_fec(input.now_ms, signals);
+    decision.fec_changed = update_fec(input, signals);
 
     const auto target = compute_bitrate();
     const auto min_change = static_cast<int>(params_.tuning.min_bitrate_change * params_.max_bitrate_kbps);

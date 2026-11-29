@@ -74,6 +74,9 @@ namespace abr {
     std::int64_t fec_up_interval_ms = 200;  ///< Minimum spacing of FEC increases.
     std::int64_t fec_down_hold_ms = 10000;  ///< Time since the last FEC increase before FEC may decrease.
     std::int64_t fec_down_interval_ms = 5000;  ///< Minimum spacing of FEC decreases.
+    std::int64_t fec_report_interval_ms = 100;  ///< How long the client batches FEC status reports (moonlight-common-c flushes them with its 100 ms periodic ping).
+    std::int64_t fec_release_clean_ms = 3000;  ///< Least clean time after a loss episode before FEC steps down (2x the mean loss-burst gap of the P2/P3 Wi-Fi profiles).
+    double fec_release_gap_factor = 2.0;  ///< The clean time must also exceed this multiple of the longest clean gap seen in the episode.
   };
 
   /**
@@ -267,6 +270,7 @@ namespace abr {
       std::uint32_t events;  ///< Loss events.
       std::uint64_t bytes;  ///< Bytes sent.
       bool lossy;  ///< Whether the tick was lossy.
+      bool congestion = false;  ///< Whether the tick's loss is attributed to congestion (excluded from FEC sizing).
     };
 
     /**
@@ -308,11 +312,34 @@ namespace abr {
     /**
      * @brief Run the adaptive FEC step.
      *
-     * @param now Current time.
+     * First attributes this tick's reported loss: it is congestion loss, which FEC must not
+     * size for, while the queue is up (filtered or in the raw RTT sample), and for a hangover
+     * of `srtt + fec_report_interval_ms + tick` after the filtered queue falls below the
+     * queueing level, because loss reports lag the queue signal by up to that much. Only the
+     * remaining (random) loss feeds the loss envelope.
+     *
+     * Then raises FEC to the envelope's target at once, and releases it in one of two ways:
+     * - after a loss episode, once the random loss has needed no more than `fec_min` for
+     *   `max(fec_release_clean_ms, fec_release_gap_factor * longest clean gap in the episode)`,
+     *   one quantum per loss window plus hangover;
+     * - otherwise as before, to the envelope's target after `fec_down_hold_ms`, at most every
+     *   `fec_down_interval_ms`; during a loss episode never below what the peak random loss
+     *   of the last `fec_down_hold_ms` needs, so FEC does not dip between the bursts of a
+     *   sustained loss process.
+     *
+     * @param input Tick input.
      * @param signals Signals for this tick; the loss envelope is filled in.
      * @return Whether the FEC percentage changed.
      */
-    bool update_fec(std::int64_t now, signals_t &signals);
+    bool update_fec(const tick_input_t &input, signals_t &signals);
+
+    /**
+     * @brief FEC percentage needed for a loss ratio.
+     *
+     * @param loss Loss ratio.
+     * @return Target FEC percentage, clamped to [`fec_min`, `cap`].
+     */
+    int fec_target(double loss, int cap) const;
 
     /**
      * @brief Highest FEC percentage allowed in the current mode.
@@ -359,6 +386,12 @@ namespace abr {
 
     std::int64_t last_fec_change_ = -1;  ///< Last FEC change, or -1.
     std::int64_t last_fec_up_ = -1;  ///< Last FEC increase, or -1.
+    double raw_queue_ms_ = 0.0;  ///< Queueing delay in this tick's raw RTT sample (no short-window filter).
+    std::int64_t last_queueing_ = -1;  ///< Last tick whose filtered queueing delay reached the queueing level, or -1.
+    bool fec_episode_ = false;  ///< Whether FEC is raised because of loss (not the session's starting FEC).
+    std::int64_t last_fec_dirty_ = -1;  ///< Last tick whose random loss needed more than `fec_min`, or -1.
+    std::int64_t fec_longest_gap_ = 0;  ///< Longest clean gap between dirty ticks in the current loss episode.
+    std::deque<std::pair<std::int64_t, double>> random_loss_history_;  ///< Random loss ratio per tick over the last `fec_down_hold_ms`.
   };
 
   /**
