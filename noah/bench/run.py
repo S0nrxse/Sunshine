@@ -4,7 +4,8 @@
     run.py sync                      copy noah/bench to WSL, build the client, upload PC scripts
     run.py check                     PC power, console user, locks, quiet sample, pairing
     run.py pair                      pair the bench client (PIN entered through Sunshine's web API)
-    run.py run --arms stock[,ID] --profiles P0,...,P5 --reps 3 [--functional]
+    run.py run --arms base,abr --profiles P0,...,P5 --reps 3 [--functional]
+                                     arms are noah/bench/arms/<name>.json, 'stock', or a raw build id
     run.py netcal [--profiles ...]   network-level calibration of the profiles (no Sunshine)
     run.py analyze SESSION_DIR       recompute summaries and the report
     run.py cleanup                   emergency restore (app entry, apps.json, qdiscs, lock)
@@ -16,6 +17,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import shutil
 import ssl
 import subprocess
@@ -41,6 +43,10 @@ CLIENT = f"{WSL_BENCH}/client/build/noah-bench-client"
 WIN = remote.WIN_BENCH
 SAMPLER = WIN + r"\host\sampler.ps1"
 SWITCH = r"D:\sunshine-noah\bin\switch.ps1"
+ARM_PS1 = WIN + r"\host\arm.ps1"
+ARMS_DIR = HERE / "arms"
+WIN_RESULTS = r"D:\sunshine-noah\bench-results"
+STOCK_CONF = r"C:\Program Files\Sunshine\config\sunshine.conf"
 APPS_JSON = r"C:\Program Files\Sunshine\config\apps.json"
 SUNSHINE_LOG = r"C:\Program Files\Sunshine\config\sunshine.log"
 CLIP = WIN + r"\workload\noah-bench-workload.mkv"
@@ -87,7 +93,7 @@ def cmd_sync(a):
     log("synced to WSL; building client")
     print(remote.wsl(f"cd {WSL_BENCH}/client && ./deps.sh && cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo"
                      f" >/dev/null && cmake --build build -j8 2>&1 | tail -1", timeout=900))
-    for f in ("sampler.ps1", "lock-keeper.ps1"):
+    for f in ("sampler.ps1", "lock-keeper.ps1", "arm.ps1"):
         remote.upload(HERE / "host" / f, WIN + "\\host\\" + f)
     log("uploaded host scripts")
 
@@ -216,6 +222,77 @@ def apps_restore(backup):
 
 # ----------------------------------------------------------------------------- arms
 
+def load_arm(name):
+    """An arm: noah/bench/arms/<name>.json ({build, overrides}), 'stock', or a raw build id (run with
+    the shared stock config, as before arms existed)."""
+    f = ARMS_DIR / f"{name}.json"
+    if f.exists():
+        d = json.loads(f.read_text())
+        d["name"] = name
+        d.setdefault("overrides", {})
+        return d
+    if name == "stock":
+        return {"name": "stock", "build": "stock", "overrides": {}}
+    return {"name": name, "build": name, "overrides": None, "raw": True}
+
+
+def arm_target(arm):
+    """switch.ps1 target: stock, arm-<name> (prepared instance), or a raw build id."""
+    if arm["build"] == "stock":
+        return "stock"
+    return arm["build"] if arm.get("raw") else f"arm-{arm['name']}"
+
+
+def arm_overrides(arm, session):
+    return {k: str(v).replace("{session}", session).replace("{arm}", arm["name"])
+            for k, v in (arm.get("overrides") or {}).items()}
+
+
+def prepare_arm(arm, session):
+    ov = json.dumps(arm_overrides(arm, session))
+    out = remote.ps_file(ARM_PS1, ["prepare", "-Name", arm["name"], "-Build", arm["build"],
+                                   "-OverridesB64", base64.b64encode(ov.encode()).decode()], timeout=600)
+    log(" ".join(out.split())[-300:])
+
+
+def stock_hashes():
+    """SHA-256 of the stock sunshine.conf and apps.json (must be identical after a session)."""
+    out = remote.ps(f"foreach ($f in '{STOCK_CONF}','{APPS_JSON}') {{ (Get-FileHash -Algorithm SHA256 -LiteralPath $f)"
+                    f".Hash.ToLower() }}")
+    conf, apps = out.split()[:2]
+    return {"sunshine.conf": conf, "apps.json": apps}
+
+
+def fetch_abr_metrics(arm, session, run_name, sunshine_log, local):
+    r"""Move this run's ABR metrics CSV (one file per stream session in the arm's abr_metrics_path)
+    to D:\sunshine-noah\bench-results\<session>\<run>\abr-metrics.csv and copy it next to the
+    run's other data. Returns the original file name, or None."""
+    if not arm_overrides(arm, session).get("abr_metrics_path"):
+        return None
+    files = re.findall(r"ABR: writing per-tick metrics to (.+?\.csv)", sunshine_log)
+    if not files:
+        log("  no 'ABR: writing per-tick metrics' line in the run's log")
+        return None
+    src = files[-1].strip()
+    dst_dir = WIN_RESULTS + "\\" + session + "\\" + run_name
+    dst = dst_dir + r"\abr-metrics.csv"
+    # The file stays open until Sunshine tears the session down; retry the move for up to 60 s.
+    out = remote.ps(f"""
+New-Item -ItemType Directory -Force '{dst_dir}' | Out-Null
+$ok = $false
+for ($i = 0; $i -lt 60 -and -not $ok; $i++) {{
+  try {{ Move-Item -LiteralPath '{src}' -Destination '{dst}' -Force -ErrorAction Stop; $ok = $true }}
+  catch {{ Start-Sleep -Seconds 1 }}
+}}
+if (-not $ok) {{ Copy-Item -LiteralPath '{src}' -Destination '{dst}' -Force; 'COPIED' }} else {{ 'MOVED' }}
+""", timeout=120)
+    subprocess.run(["scp", "-q", "-F", remote.FLEET_SSH_CONFIG, "-o", "BatchMode=yes",
+                    "fleet-gamingpc-windows:" + dst.replace("\\", "/"), str(local / "abr-metrics.csv")],
+                   check=False, timeout=120, stdin=subprocess.DEVNULL)
+    log(f"  ABR metrics {out.strip()} -> {dst}")
+    return src.rsplit("\\", 1)[-1]
+
+
 def arm_identity():
     out = remote.ps(r"""
 $p = Get-CimInstance Win32_Process -Filter "Name='sunshine.exe'" | Select -First 1
@@ -228,11 +305,12 @@ $h = (Get-FileHash -Algorithm SHA256 $p.ExecutablePath).Hash.ToLower().Substring
 
 
 def switch_arm(arm):
-    if arm == "stock" and not remote.ps(f"Test-Path '{SWITCH}'").strip() == "True":
+    target = arm_target(arm) if isinstance(arm, dict) else arm
+    if target == "stock" and not remote.ps(f"Test-Path '{SWITCH}'").strip() == "True":
         log("no switch.ps1 installed; stock is the running service")
         return
-    out = remote.ps_file(SWITCH, [arm, "-Agent", "bench", "-NoLock"], timeout=600)
-    log(f"switch {arm}: " + " ".join(out.split())[-300:])
+    out = remote.ps_file(SWITCH, [target, "-Agent", "bench", "-NoLock"], timeout=600)
+    log(f"switch {target}: " + " ".join(out.split())[-300:])
 
 
 # ----------------------------------------------------------------------------- one run
@@ -252,7 +330,8 @@ def sunshine_log_since(offset):
     return remote.ps(script, timeout=60, check=False)
 
 
-def run_one(sess, arm, prof_id, bitrate, rep, a, run_idx):
+def run_one(sess, armd, prof_id, bitrate, rep, a, run_idx):
+    arm = armd["name"]
     profile = json.loads((HERE / "profiles" / f"{prof_id}.json").read_text())
     name = f"{run_idx:03d}-{prof_id}-{bitrate // 1000}M-{arm}-r{rep}"
     local = sess["local"] / name
@@ -262,6 +341,7 @@ def run_one(sess, arm, prof_id, bitrate, rep, a, run_idx):
     meta = {"run": name, "arm": arm, "profile": prof_id, "bitrate_kbps": bitrate, "rep": rep,
             "seconds": a.seconds, "warmup_s": WARMUP_S, "quiet_limit_pct": QUIET_LIMIT,
             "win_utc_offset_min": sess["tz"], "arm_identity": sess["arm_identity"].get(arm),
+            "arm_build": armd["build"], "arm_overrides": arm_overrides(armd, sess["name"]),
             "functional": a.functional}
     # quiet host
     if not a.functional:
@@ -303,7 +383,9 @@ def run_one(sess, arm, prof_id, bitrate, rep, a, run_idx):
     except subprocess.TimeoutExpired:
         sampler.kill()
     host_f.close()
-    (local / "sunshine.log").write_text(sunshine_log_since(off))
+    slog = sunshine_log_since(off)
+    (local / "sunshine.log").write_text(slog)
+    meta["abr_metrics_file"] = fetch_abr_metrics(armd, sess["name"], name, slog, local)
     subprocess.run(["rsync", "-rt", f"gamingpc-wsl:{wsl_dir}/", f"{local}/"], check=False)
     (local / "meta.json").write_text(json.dumps(meta, indent=1))
     summary = analyze.run_summary(local, profile, meta) if (local / "client.json").exists() else {
@@ -311,8 +393,8 @@ def run_one(sess, arm, prof_id, bitrate, rep, a, run_idx):
         "notes": [f"client failed rc={cl.returncode}"]}
     (local / "summary.json").write_text(json.dumps(summary, indent=1))
     subprocess.run(["rsync", "-rt", f"{local}/", f"gamingpc-wsl:{wsl_dir}/"], check=False)
-    keys = ("delivered_fps", "unrecoverable_loss_pct", "stall_ms_per_min", "wire_rx_mbps", "excess_rtt_p95_ms",
-            "sunshine_cpu_avg_pct")
+    keys = ("delivered_fps", "unrecoverable_loss_pct", "stall_ms_per_min", "video_mbps", "excess_rtt_p95_ms",
+            "sunshine_cpu_avg_pct", "abr_bitrate_changes", "abr_fec_mean_pct", "abr_bitrate_min_kbps")
     log(f"  {name}: valid={summary.get('valid')} " + " ".join(f"{k}={summary.get(k)}" for k in keys)
         + (f" notes={summary['notes']}" if summary.get("notes") else ""))
     return summary
@@ -337,6 +419,7 @@ def wait_cpu_heavy_free(max_wait_s=6 * 3600):
 
 def cmd_run(a):
     arms = a.arms.split(",")
+    armd = {n: load_arm(n) for n in arms}
     profiles = a.profiles.split(",")
     configs = []
     for p in profiles:
@@ -346,7 +429,8 @@ def cmd_run(a):
         configs += [(p, br) for br in rates]
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     session = f"{stamp}-{'functional' if a.functional else 'measured'}"
-    sess = {"local": LOCAL_RESULTS / session, "wsl": f"{WSL_RESULTS}/{session}", "arm_identity": {}}
+    sess = {"local": LOCAL_RESULTS / session, "wsl": f"{WSL_RESULTS}/{session}", "arm_identity": {},
+            "name": session}
     sess["local"].mkdir(parents=True)
     n_runs = len(configs) * a.reps * len(arms)
     log(f"session {session}: {n_runs} runs ({len(configs)} configs x {a.reps} reps x {len(arms)} arms)")
@@ -365,8 +449,16 @@ def cmd_run(a):
     backup = None
     summaries = []
     current_arm = None
+    hashes_before = hashes_after = None
+    prepared = False
     try:
         sess["tz"] = win_utc_offset_min()
+        hashes_before = stock_hashes()
+        log(f"stock sunshine.conf {hashes_before['sunshine.conf'][:16]}…, apps.json {hashes_before['apps.json'][:16]}…")
+        for n in arms:
+            if armd[n]["build"] != "stock" and not armd[n].get("raw"):
+                prepare_arm(armd[n], session)
+                prepared = True
         net_up()
         if not a.app:
             backup = apps_install(stamp)
@@ -378,11 +470,11 @@ def cmd_run(a):
                     remote.lock_heartbeat("service", token)
                     ensure_hold(2)
                     if arm != current_arm:
-                        switch_arm(arm)
+                        switch_arm(armd[arm])
                         current_arm = arm
                         sess["arm_identity"].setdefault(arm, arm_identity())
                     for attempt in range(1 + a.retries):
-                        s = run_one(sess, arm, prof, br, rep, a, run_idx)
+                        s = run_one(sess, armd[arm], prof, br, rep, a, run_idx)
                         if s.get("valid") or a.functional:
                             break
                         log(f"run invalid ({s.get('notes')}); retry {attempt + 1}/{a.retries}")
@@ -398,15 +490,24 @@ def cmd_run(a):
             if current_arm not in (None, "stock"):
                 switch_arm("stock")
             log(f"stock identity: {arm_identity()}")
+            if prepared:
+                log(" ".join(remote.ps_file(ARM_PS1, ["remove-all"], timeout=300).split()))
+            hashes_after = stock_hashes()
+            same = hashes_after == hashes_before
+            log(f"stock config after session: sunshine.conf {hashes_after['sunshine.conf'][:16]}…, apps.json "
+                f"{hashes_after['apps.json'][:16]}… -> {'IDENTICAL' if same else 'CHANGED (restore from backup!)'}")
         finally:
             log("service lock: " + remote.lock_release("service", token))
     meta = {"session": session, "date": datetime.now().isoformat(timespec="seconds"), "arms": arms,
             "arm_identity": sess["arm_identity"], "profiles": profiles, "reps": a.reps, "seconds": a.seconds,
             "warmup_s": WARMUP_S, "stream": "1920x1080 60 fps HEVC, packet size 1392 requested (host cap 1256)",
             "workload": f"noah-bench-workload.mkv sha256 {CLIP_SHA256[:16]}…" if not a.app else f"app {a.app}",
-            "functional": a.functional}
+            "functional": a.functional,
+            "arm_defs": {n: {"build": armd[n]["build"], "overrides": arm_overrides(armd[n], session)} for n in arms},
+            "stock_hashes_before": hashes_before, "stock_hashes_after": hashes_after,
+            "stock_config_identical": hashes_before is not None and hashes_before == hashes_after}
     (sess["local"] / "session.json").write_text(json.dumps(meta, indent=1))
-    print(analyze.report(sess["local"], summaries, meta, arms))
+    print(analyze.report(sess["local"], summaries, meta, arms, a.p1_ref_mbps))
     subprocess.run(["rsync", "-rt", f"{sess['local']}/", f"gamingpc-wsl:{sess['wsl']}/"], check=False)
     log(f"raw data: NOAH {sess['local']}, WSL {sess['wsl']}")
 
@@ -422,7 +523,7 @@ def cmd_analyze(a):
             (run / "summary.json").read_text())
         (run / "summary.json").write_text(json.dumps(s, indent=1))
         summaries.append(s)
-    print(analyze.report(d, summaries, meta, meta["arms"]))
+    print(analyze.report(d, summaries, meta, meta["arms"], a.p1_ref_mbps))
 
 
 def cmd_netcal(a):
@@ -466,6 +567,10 @@ def cmd_cleanup(a):
         apps_restore(a.backup)
     if a.down:
         remote.wsl(f"sudo {WSL_BENCH}/netns/bench-net.sh down", check=False)
+    if a.arms:
+        # Only with the service lock free or ours: arm.ps1 refuses to delete a running arm.
+        switch_arm("stock")
+        log(" ".join(remote.ps_file(ARM_PS1, ["remove-all"], timeout=300).split()))
     log("service lock: " + str(remote.lock_owner("service")))
 
 
@@ -485,6 +590,7 @@ def main():
     s.add_argument("--retries", type=int, default=1, help="extra attempts for an invalid run")
     s.add_argument("--functional", action="store_true", help="unmeasured: ignore cpu-heavy and quiet checks")
     s.add_argument("--app", help="stream this existing app instead of installing the workload app")
+    s.add_argument("--p1-ref-mbps", type=float, help="P4 recovery reference (base P1 video Mbps) if not in the session")
     s = sub.add_parser("netcal")
     s.add_argument("--profiles", default="P0,P1,P2,P3,P4,P5")
     s.add_argument("--seconds", type=int, default=60)
@@ -492,9 +598,11 @@ def main():
     s.add_argument("--functional", action="store_true")
     s = sub.add_parser("analyze")
     s.add_argument("session")
+    s.add_argument("--p1-ref-mbps", type=float, help="P4 recovery reference (base P1 video Mbps) if not in the session")
     s = sub.add_parser("cleanup")
     s.add_argument("--backup", help=r"apps.json backup to restore (D:\sunshine-noah\bench\backup\...)")
     s.add_argument("--down", action="store_true", help="also remove the bench namespaces and relays")
+    s.add_argument("--arms", action="store_true", help="also switch to stock and remove the arm instances")
     a = p.parse_args()
     {"sync": cmd_sync, "check": cmd_check, "pair": cmd_pair, "run": cmd_run, "analyze": cmd_analyze, "netcal": cmd_netcal,
      "cleanup": cmd_cleanup}[a.cmd](a)
