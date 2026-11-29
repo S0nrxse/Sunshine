@@ -1,7 +1,7 @@
 {
   "description": "As abr, plus send pacing at 100 Mbps",
-  "ref": "noah/main",
-  "build": "85685fbc96",
+  "ref": "noah/main@dc0d5a00",
+  "build": "dc0d5a00a5",
   "overrides": {
     "abr_enabled": "enabled",
     "abr_fec_min": 10,
