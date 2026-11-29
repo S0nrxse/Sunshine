@@ -12,6 +12,12 @@ include(dependencies/Boost_Sunshine)
 # moonlight common library
 set(ENET_NO_INSTALL ON CACHE BOOL "Don't install any libraries built for enet")
 add_subdirectory("${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/enet")
+if(WIN32)
+    # Sunshine-NOAH: millisecond ENet clock on Windows (noah/patches/README.md)
+    include("${CMAKE_SOURCE_DIR}/noah/patches/noah_patches.cmake")
+    noah_patch_target_source(enet "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/enet/win32.c"
+            "${CMAKE_SOURCE_DIR}/noah/patches/enet-win32-qpc-clock.patch")
+endif()
 
 # web server
 add_subdirectory("${CMAKE_SOURCE_DIR}/third-party/Simple-Web-Server")
