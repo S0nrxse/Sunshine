@@ -6,6 +6,7 @@
 #   pc.sh build <ref> [args...]     build a ref (build-windows.ps1 -Ref <ref> args...)
 #   pc.sh switch <stock|id> [args]  switch services (switch.ps1)
 #   pc.sh status                    service status (switch.ps1 status) and locks
+#   pc.sh boot <set <target>|clear|status>  keep a build/arm across reboots (boot-target.ps1)
 #   pc.sh probe [args...]           running binary, encoder probe, idle RAM (probe.ps1)
 #   pc.sh lock <acquire|release|status> [name] [args...]
 #   pc.sh verify <build-id>         switch to a build, check it, switch back to stock
@@ -159,7 +160,8 @@ case $cmd in
   setup) sync_scripts; pc_script setup-toolchain.ps1 "$@" ;;
   build) ref=${1:?usage: pc.sh build <ref> [args]}; shift; sync_scripts; mapfile -t ag < <(agent_arg "$@"); pc_script build-windows.ps1 -Ref "$ref" "${ag[@]}" "$@" ;;
   switch) sync_scripts; mapfile -t ag < <(agent_arg "$@"); pc_script switch.ps1 "${1:?usage: pc.sh switch <stock|build-id>}" "${ag[@]}" "${@:2}" ;;
-  status) sync_scripts; pc_script switch.ps1 status; pc_script lock.ps1 status ;;
+  status) sync_scripts; pc_script switch.ps1 status; pc_script lock.ps1 status; pc_script boot-target.ps1 status ;;
+  boot) sync_scripts; pc_script boot-target.ps1 "${1:?usage: pc.sh boot <set <target>|clear|status>}" "${@:2}" ;;
   probe) sync_scripts; pc_script probe.ps1 "$@" ;;
   lock) sync_scripts; mapfile -t ag < <(agent_arg "$@"); pc_script lock.ps1 "${1:?usage: pc.sh lock <acquire|release|status> [name]}" "${@:2}" "${ag[@]}" ;;
   verify) sync_scripts; verify "$@" ;;

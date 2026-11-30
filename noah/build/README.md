@@ -28,6 +28,10 @@ Stop-Service SunshineNoahService -ErrorAction SilentlyContinue; Start-Service Su
 A reboot also restores stock: `SunshineService` stays Automatic and
 `SunshineNoahService` is Manual (demand start).
 
+If a boot target is set (`pc.sh boot status`), the startup task `Sunshine-NOAH boot target`
+switches back to that build 60 s after each boot. Stock still starts first, and a failed
+switch restores it. To make reboots stay on stock, run `noah/build/pc.sh boot clear`.
+
 `switch.ps1 stock` stops the fork service, waits until no `sunshine.exe` runs,
 starts `SunshineService` and waits until `http://127.0.0.1:47989/serverinfo` answers
 from `C:\Program Files\Sunshine\sunshine.exe`. If the stock service is unhealthy,
