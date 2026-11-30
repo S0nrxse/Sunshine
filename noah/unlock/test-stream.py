@@ -10,7 +10,9 @@ never switches back to stock or removes arms at the end.
 
 Each scenario:
   1. refuses if a stream is active or someone used the console in the last 30 minutes;
-  2. locks the console session (LockWorkStation as the user) and checks WTS says locked;
+  2. locks the console session (LockWorkStation as the user) and checks WTS says locked
+     (with --signed-out, the first scenario instead checks that nobody is signed in, e.g. after
+     a reboot);
   3. streams with the bench client (`cmd`: the NOAH Bench app, mpv, a Sunshine app with a cmd;
      `desktop`: the Desktop app, no cmd), polling the session state while it runs;
   4. after the client quits, waits for the relock and checks WTS says locked again;
@@ -85,21 +87,27 @@ def prepare_trial(build):
     log(f"running: {bench.arm_identity()}")
 
 
-def scenario(name, seconds, results):
+def scenario(name, seconds, results, signed_out=False):
     busy = owner_busy()
     if busy:
         raise SystemExit(f"not starting scenario {name}: {busy}")
-    app = bench.APP_NAME if name == "cmd" else "Desktop"
-    log(f"--- scenario {name}: app {app!r}")
-    subprocess.run([PC_UNLOCK, "lock"], check=True, timeout=120)
-    for _ in range(10):
-        if wts_state() == "locked":
-            break
-        time.sleep(1)
-    before = system_state()
-    log(f"before stream (SYSTEM view): {before}")
-    if "wts=locked" not in before:
-        raise SystemExit("the session did not lock; stopping")
+    app = {"cmd": bench.APP_NAME, "desktop": "Desktop", "steam": "Steam Big Picture"}[name]
+    log(f"--- scenario {name}: app {app!r}" + (" (from signed out)" if signed_out else ""))
+    if signed_out:
+        before = system_state()
+        log(f"before stream (SYSTEM view): {before}")
+        if "signed_in=no" not in before:
+            raise SystemExit("--signed-out: someone is signed in on the console; stopping")
+    else:
+        subprocess.run([PC_UNLOCK, "lock"], check=True, timeout=120)
+        for _ in range(10):
+            if wts_state() == "locked":
+                break
+            time.sleep(1)
+        before = system_state()
+        log(f"before stream (SYSTEM view): {before}")
+        if "wts=locked" not in before:
+            raise SystemExit("the session did not lock; stopping")
 
     samples = []
     stop = threading.Event()
@@ -146,8 +154,10 @@ def scenario(name, seconds, results):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--prepare-trial", metavar="BUILD")
-    p.add_argument("--scenario", action="append", choices=["cmd", "desktop"], default=[])
+    p.add_argument("--scenario", action="append", choices=["cmd", "desktop", "steam"], default=[])
     p.add_argument("--seconds", type=int, default=20)
+    p.add_argument("--signed-out", action="store_true",
+                   help="first scenario starts with nobody signed in (after a reboot) instead of locking")
     a = p.parse_args()
     bench.ensure_hold(2)
     busy = owner_busy()
@@ -166,9 +176,9 @@ def main():
             bench.net_up()
         if "cmd" in a.scenario:
             backup = bench.apps_install(time.strftime("%Y%m%d-%H%M%S"))
-        for s in a.scenario:
+        for i, s in enumerate(a.scenario):
             remote.lock_heartbeat("service", token)
-            scenario(s, a.seconds, results)
+            scenario(s, a.seconds, results, signed_out=a.signed_out and i == 0)
             time.sleep(5)
     finally:
         try:

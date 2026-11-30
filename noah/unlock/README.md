@@ -6,8 +6,7 @@ stream ends the PC locks again. Someone sitting at the PC still gets the normal 
 screen: the NOAH credential provider shows no tile until Sunshine asks for it.
 
 Status (2026-11-29): prototype, live in the `trial` arm (build `bb55317716`, `noah_unlock = enabled`).
-Lock and unlock are tested on the gaming PC (see "Verification"). The fresh-boot sign-in path
-(nobody signed in yet) is implemented and ready, but **untested**.
+Lock and unlock, and sign-in after a fresh boot, are tested on the gaming PC (see "Verification").
 
 ## Recovery (read this first)
 
@@ -160,20 +159,27 @@ restores `apps.json`. Unlike `noah/bench/run.py run` it never switches to stock 
 - Desktop from the locked state: unlocked after 500 ms, 1174/1174 frames, relocked.
 - Lockout flag set by hand: 12 SYSTEM signals over 6 s, "trigger ignored: lockout is active",
   session stayed locked; `set-secret` cleared it.
+- Fresh boot, 2026-11-29 20:03 (owner approved the reboot). The startup task `Sunshine-NOAH boot
+  target` had the fork up 48 s after SSH answered, with `session=1 user_token=no wts=locked
+  signed_in=no`. `test-stream.py --signed-out --scenario steam --scenario desktop --seconds 25`:
+  - Steam Big Picture from signed out: "signed in and unlocked after 504 ms (1 signals)", then
+    `Executing: [steam://open/bigpicture]`, 1209/1209 frames, and relocked when the stream
+    ended. The console session id stayed 1, so Sunshine did not restart.
+  - Desktop from the locked state: unlocked after 501 ms, 784/784 frames, relocked.
+  - The stock config was unchanged.
 - Unit tests: `test_sunshine --gtest_filter='NoahUnlock*'` (20 tests) pass on Linux;
   `ConfigConsistencyTest` passes.
 
 ## Known limits
 
-- Not tested yet: the fresh-boot path (below), `/resume` after a disconnect (the bench client always
-  quits and relaunches; Moonlight resumes), a real failed logon (the lockout was tested by setting
-  the flag), the 60 s no-stream relock, and Steam Big Picture itself (the tests used mpv and Desktop).
-
-- **Fresh boot / signed out (untested).** After a reboot, or after the user signed out, the
-  console session belongs to LogonUI. Signing in may keep that session or move to a new one. If the
-  console session id changes, `sunshinesvc` restarts Sunshine (it follows the console session) and
-  the launch request in progress is lost; Moonlight's retry then finds the user signed in and
-  launches normally. Needs a test with the owner's OK.
+- Not tested yet:
+  - `/resume` after a disconnect. The bench client always quits and relaunches; Moonlight resumes.
+  - A real failed logon. The lockout was tested by setting the flag by hand.
+  - The 60 s no-stream relock.
+  - Sign-in after the user signed out, as opposed to after a reboot.
+- **Fresh boot:** in the test, signing in kept console session 1. If a sign-in ever moves the
+  console to a new session id, `sunshinesvc` restarts Sunshine, which follows the console session.
+  The launch request in progress is then lost, and Moonlight's retry launches normally.
 - Only one account: the stored user. A different user's locked session fails once and sets the
   lockout flag.
 - Windows Hello or a PIN as the only sign-in would not matter: the provider uses the password.
