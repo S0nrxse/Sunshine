@@ -17,12 +17,12 @@
 #include <wtsapi32.h>
 // clang-format on
 
+#include "common.h"
+
 #include <cstdio>
 #include <cwchar>
 #include <string>
 #include <vector>
-
-#include "common.h"
 
 namespace {
 
@@ -92,7 +92,8 @@ namespace {
    * @return `locked`, `unlocked` or `unknown`.
    */
   const wchar_t *flags_text(DWORD flags) {
-    return flags == 0 ? L"locked" : flags == 1 ? L"unlocked" : L"unknown";
+    return flags == 0 ? L"locked" : flags == 1 ? L"unlocked" :
+                                                 L"unknown";
   }
 
   /**

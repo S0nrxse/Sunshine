@@ -10,11 +10,11 @@
 #include <wtsapi32.h>
 // clang-format on
 
+#include "common.h"
+
 #include <cstdarg>
 #include <cstdio>
 #include <vector>
-
-#include "common.h"
 
 namespace noah {
 

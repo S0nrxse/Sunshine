@@ -16,12 +16,12 @@
 #include <credentialprovider.h>
 // clang-format on
 
+#include "common.h"
+
 #include <atomic>
 #include <cstring>
 #include <new>
 #include <string>
-
-#include "common.h"
 
 namespace {
 
@@ -139,11 +139,13 @@ namespace {
 
     // IUnknown
     IFACEMETHODIMP_(ULONG)
+
     AddRef() override {
       return ++refs_;
     }
 
     IFACEMETHODIMP_(ULONG)
+
     Release() override {
       const long r = --refs_;
       if (r == 0) {
@@ -268,11 +270,13 @@ namespace {
 
     // IUnknown
     IFACEMETHODIMP_(ULONG)
+
     AddRef() override {
       return ++refs_;
     }
 
     IFACEMETHODIMP_(ULONG)
+
     Release() override {
       const long r = --refs_;
       if (r == 0) {
@@ -674,11 +678,13 @@ namespace {
   class factory_t final: public IClassFactory {
   public:
     IFACEMETHODIMP_(ULONG)
+
     AddRef() override {
       return 2;
     }
 
     IFACEMETHODIMP_(ULONG)
+
     Release() override {
       return 1;
     }
