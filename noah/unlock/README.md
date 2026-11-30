@@ -188,6 +188,10 @@ restores `apps.json`. Unlike `noah/bench/run.py run` it never switches to stock 
 
 ## Extras on the gaming PC (2026-11-30)
 
+These were removed from the PC the same day. The owner decided against Steam Big Picture. The scripts are kept
+here for reference. If one is ever reinstalled, stop the app before restarting Sunshine: a restart skips the
+app's undo commands, which once left taskbar auto-hide off.
+
 - **`presign.ps1`: sign in at power-up.** The SYSTEM startup task `NOAH stream-unlock presign`
   runs 30 s after boot.
   - If nobody is signed in and no stream is active, it asks the provider to sign in
