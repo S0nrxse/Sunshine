@@ -30,6 +30,7 @@
 #include "httpcommon.h"
 #include "logging.h"
 #include "network.h"
+#include "noah_unlock.h"
 #include "nvhttp.h"
 #include "platform/common.h"
 #include "process.h"
@@ -1333,6 +1334,7 @@ namespace nvhttp {
 
     pt::ptree tree;
     bool revert_display_configuration {false};
+    auto unlock_outcome {noah_unlock::result_e::disabled};
     auto g = util::fail_guard([&]() {
       std::ostringstream data;
 
@@ -1346,6 +1348,10 @@ namespace nvhttp {
 
       if (revert_display_configuration) {
         display_device::revert_configuration();
+      }
+
+      if (tree.get("root.<xmlattr>.status_code", 0) != 200) {
+        noah_unlock::stream_request_failed(unlock_outcome, rtsp_stream::session_count());
       }
     });
 
@@ -1373,6 +1379,9 @@ namespace nvhttp {
 
       return;
     }
+
+    // Sunshine-NOAH: sign in or unlock the console session first, so the app can start as the user.
+    unlock_outcome = noah_unlock::before_stream_request();
 
     host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     auto launch_session = make_launch_session(host_audio, args);
@@ -1450,6 +1459,7 @@ namespace nvhttp {
     print_req<SunshineHTTPS>(request);
 
     pt::ptree tree;
+    auto unlock_outcome {noah_unlock::result_e::disabled};
     auto g = util::fail_guard([&]() {
       std::ostringstream data;
 
@@ -1460,6 +1470,10 @@ namespace nvhttp {
       pt::write_xml(data, tree);
       response->write(data.str());
       response->close_connection_after_response = true;
+
+      if (tree.get("root.<xmlattr>.status_code", 0) != 200) {
+        noah_unlock::stream_request_failed(unlock_outcome, rtsp_stream::session_count());
+      }
     });
 
     auto current_appid = proc::proc.running();
@@ -1482,6 +1496,9 @@ namespace nvhttp {
 
       return;
     }
+
+    // Sunshine-NOAH: unlock again if the session was locked when the previous stream ended.
+    unlock_outcome = noah_unlock::before_stream_request();
 
     // Newer Moonlight clients send localAudioPlayMode on /resume too,
     // so we should use it if it's present in the args and there are

@@ -2249,6 +2249,84 @@ supported on the current platform.
     </tr>
 </table>
 
+### noah_unlock
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Sunshine-NOAH, Windows only: when a paired client launches or resumes an app while the console
+            session is locked or nobody is signed in, ask the NOAH stream-unlock credential provider to sign in
+            and wait until the desktop is unlocked, so the app can start as the user. Needs the provider from
+            `noah/unlock` installed with a stored password; see `noah/unlock/README.md`. Has no effect elsewhere.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            disabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            noah_unlock = enabled
+            @endcode</td>
+    </tr>
+</table>
+
+### noah_unlock_timeout
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Sunshine-NOAH: seconds to wait for the session to be signed in and unlocked when
+            [noah_unlock](#noah_unlock) is enabled. On timeout the request continues as upstream would.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            45
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">1-600</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            noah_unlock_timeout = 30
+            @endcode</td>
+    </tr>
+</table>
+
+### noah_unlock_relock
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Sunshine-NOAH: lock the console session again when the last stream session ends, if that stream
+            found it locked or signed out and [noah_unlock](#noah_unlock) unlocked it.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            noah_unlock_relock = disabled
+            @endcode</td>
+    </tr>
+</table>
+
 ### qp
 
 <table>

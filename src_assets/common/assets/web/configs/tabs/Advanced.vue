@@ -71,6 +71,29 @@ const config = ref(props.config)
       <div class="form-text">{{ $t('config.noah_rfi_dpb_frames_desc') }}</div>
     </div>
 
+    <!-- Sunshine-NOAH: Stream unlock -->
+    <Checkbox class="mb-3"
+              id="noah_unlock"
+              locale-prefix="config"
+              v-model="config.noah_unlock"
+              default="false"
+    ></Checkbox>
+
+    <!-- Sunshine-NOAH: Stream unlock timeout -->
+    <div class="mb-3">
+      <label for="noah_unlock_timeout" class="form-label">{{ $t('config.noah_unlock_timeout') }}</label>
+      <input type="number" class="form-control" id="noah_unlock_timeout" placeholder="45" min="1" max="600" v-model="config.noah_unlock_timeout" />
+      <div class="form-text">{{ $t('config.noah_unlock_timeout_desc') }}</div>
+    </div>
+
+    <!-- Sunshine-NOAH: Lock again after the stream -->
+    <Checkbox class="mb-3"
+              id="noah_unlock_relock"
+              locale-prefix="config"
+              v-model="config.noah_unlock_relock"
+              default="true"
+    ></Checkbox>
+
     <!-- Quantization Parameter -->
     <div class="mb-3">
       <label for="qp" class="form-label">{{ $t('config.qp') }}</label>

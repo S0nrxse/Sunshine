@@ -1,0 +1,4 @@
+LIBRARY noah-unlock-provider
+EXPORTS
+    DllGetClassObject = NoahDllGetClassObject PRIVATE
+    DllCanUnloadNow = NoahDllCanUnloadNow PRIVATE
