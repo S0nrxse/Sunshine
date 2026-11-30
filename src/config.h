@@ -268,6 +268,11 @@ namespace config {
     int abr_fec_max = -1;  ///< Highest adaptive FEC percentage, or -1 to use `fec_percentage`.
     std::string abr_metrics_path;  ///< Optional per-tick controller CSV file or directory.
     int noah_pacing_mbps = 0;  ///< Video send pacing rate in Mbps, or 0 for upstream pacing.
+
+    // Sunshine-NOAH stream unlock (see noah/unlock/README.md). Disabled by default.
+    bool noah_unlock = false;  ///< Sign in or unlock the console session when a paired client launches or resumes.
+    int noah_unlock_timeout = 45;  ///< Seconds to wait for the session to be signed in and unlocked.
+    bool noah_unlock_relock = true;  ///< Lock the session again when a stream that unlocked it ends.
   };
 
   /**

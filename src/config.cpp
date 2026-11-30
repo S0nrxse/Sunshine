@@ -1803,6 +1803,9 @@ namespace config {
     }
     int_between_f(vars, "noah_pacing_mbps", stream.noah_pacing_mbps, {0, 100'000});
     int_between_f(vars, "noah_rfi_dpb_frames", video.nv.rfi_dpb_frames, {0, 16});
+    bool_f(vars, "noah_unlock", stream.noah_unlock);
+    int_between_f(vars, "noah_unlock_timeout", stream.noah_unlock_timeout, {1, 600});
+    bool_f(vars, "noah_unlock_relock", stream.noah_unlock_relock);
 
     map_int_int_f(vars, "keybindings"s, input.keybindings);
 

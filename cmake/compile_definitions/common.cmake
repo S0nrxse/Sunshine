@@ -199,6 +199,8 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/abr/abr_link.h"
         "${CMAKE_SOURCE_DIR}/src/abr/abr_session.cpp"
         "${CMAKE_SOURCE_DIR}/src/abr/abr_session.h"
+        "${CMAKE_SOURCE_DIR}/src/noah_unlock.cpp"
+        "${CMAKE_SOURCE_DIR}/src/noah_unlock.h"
         ${PLATFORM_TARGET_FILES})
 
 if(NOT SUNSHINE_ASSETS_DIR_DEF)

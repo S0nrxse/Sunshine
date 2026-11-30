@@ -30,6 +30,7 @@ extern "C" {
 #include "input.h"
 #include "logging.h"
 #include "network.h"
+#include "noah_unlock.h"
 #include "platform/common.h"
 #include "process.h"
 #include "stream.h"
@@ -2385,6 +2386,9 @@ namespace stream {
         }
 
         platf::streaming_will_stop();
+
+        // Sunshine-NOAH: lock the console session again if this stream unlocked it.
+        noah_unlock::streams_stopped();
       }
 
       BOOST_LOG(debug) << "Session ended"sv;
@@ -2425,6 +2429,7 @@ namespace stream {
       session.state.store(state_e::RUNNING, std::memory_order_relaxed);
 
       // If this is the first session, invoke the platform callbacks
+      noah_unlock::stream_started();
       if (++running_sessions == 1) {
         platf::streaming_will_start();
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
