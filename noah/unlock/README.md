@@ -185,3 +185,29 @@ restores `apps.json`. Unlike `noah/bench/run.py run` it never switches to stock 
 - Windows Hello or a PIN as the only sign-in would not matter: the provider uses the password.
 - If the provider is not registered or the secret is missing, Sunshine waits the full timeout
   (45 s) before continuing.
+
+## Extras on the gaming PC (2026-11-30)
+
+- **`presign.ps1`: sign in at power-up.** The SYSTEM startup task `NOAH stream-unlock presign`
+  runs 30 s after boot.
+  - If nobody is signed in and no stream is active, it asks the provider to sign in
+    (`noah-unlock.exe signal`), then locks the session at once. Steam and the other startup apps
+    then load behind the lock screen, so Big Picture opens quickly when a stream starts.
+  - Exposure: for about 1-3 s between sign-in and lock, the desktop shows on the PC's own monitor.
+  - If a stream starts during that window, the session is left unlocked for the stream.
+  - Install: copy the script to `C:\Program Files\NOAH\stream-unlock\`, then run
+    `presign.ps1 install`. Remove with `presign.ps1 uninstall`.
+  - Log: `C:\ProgramData\NOAH\stream-unlock\presign.log`.
+- **`taskbar.ps1`: no taskbar strip in Big Picture.** With taskbar auto-hide on, Windows keeps a
+  1-2 px strip at the bottom edge, which shows over Big Picture for the whole stream.
+  - The Steam Big Picture app's prep command runs `taskbar.ps1 off` before launch and
+    `taskbar.ps1 restore` when the app quits.
+  - It changes the setting only if auto-hide was on, and it uses `SHAppBarMessage`, so Explorer
+    does not restart.
+  - Tested: off, then restore, as the user, with the state back to auto-hide.
+- **Steam must not be started by Sunshine.** When the app quits, Sunshine kills the processes its
+  command started ("App did not fully exit within the timeout. Terminating the app's remaining
+  processes"). If `steam://open/bigpicture` cold-started Steam, that kills Steam too.
+  - Starting Steam from the user's Run key at sign-in avoids this, and `presign.ps1` makes that
+    happen at boot.
+  - Tested: `steam://close/bigpicture` on its own leaves Steam running.
