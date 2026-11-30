@@ -5,8 +5,9 @@ session is locked or signed out, the PC signs in by itself, Sunshine starts the 
 stream ends the PC locks again. Someone sitting at the PC still gets the normal Windows password
 screen: the NOAH credential provider shows no tile until Sunshine asks for it.
 
-Status (2026-11-29): prototype. Lock/unlock tested on the gaming PC (see "Verification"). The
-fresh-boot sign-in path (nobody signed in yet) is implemented and ready, but **untested**.
+Status (2026-11-29): prototype, live in the `trial` arm (build `bb55317716`, `noah_unlock = enabled`).
+Lock and unlock are tested on the gaming PC (see "Verification"). The fresh-boot sign-in path
+(nobody signed in yet) is implemented and ready, but **untested**.
 
 ## Recovery (read this first)
 
@@ -138,7 +139,35 @@ Then enable it in Sunshine: the trial arm's overrides get `noah_unlock = enabled
 Test helpers: `pc-unlock.sh lock` (LockWorkStation as the console user), `state` and
 `signal [seconds]` (as SYSTEM, through a one-off scheduled task), `log`.
 
+End-to-end test against the running service: `noah/unlock/test-stream.py --scenario cmd --scenario desktop`
+(add `--prepare-trial <build>` to re-prepare arm `trial` first). It holds the `service` lock, locks
+the session, streams with the bench client (`cmd` = the NOAH Bench mpv app, `desktop` = Desktop),
+samples the WTS state every ~1.3 s, checks the relock, prints Sunshine's `noah_unlock` log lines and
+restores `apps.json`. Unlike `noah/bench/run.py run` it never switches to stock or removes arms.
+
+## Verification (2026-11-29, gaming PC, Windows 11 Home build 26300)
+
+- Provider build (`build.sh`, gcc 16.2 UCRT64): imports KERNEL32, ADVAPI32, ole32, Secur32,
+  WTSAPI32 and `api-ms-win-crt-*` only; exports `DllCanUnloadNow`, `DllGetClassObject`.
+- Lock + SYSTEM signal: `state` locked; `signal 30` as SYSTEM: "after 1516 ms, 3 signals: ...
+  wts=unlocked"; provider log: trigger, GetCredentialCount, GetSerialization (logon), ReportResult
+  success, UnAdvise. LogonUI on this build uses `CPUS_LOGON` for the lock screen too.
+- An elevated administrator over SSH, while LogonUI holds the event: "cannot open the trigger event:
+  5 (Access is denied.)"; the session stayed locked.
+- `cmd` app (NOAH Bench, mpv) from the locked state: "noah_unlock: console session signed in and
+  unlocked after 510 ms (1 signals)", mpv executed, 1165/1165 frames, then "locking the console
+  session (the stream ended): ok"; WTS locked at launch, unlocked from 1.3 s, locked again at the end.
+- Desktop from the locked state: unlocked after 500 ms, 1174/1174 frames, relocked.
+- Lockout flag set by hand: 12 SYSTEM signals over 6 s, "trigger ignored: lockout is active",
+  session stayed locked; `set-secret` cleared it.
+- Unit tests: `test_sunshine --gtest_filter='NoahUnlock*'` (20 tests) pass on Linux;
+  `ConfigConsistencyTest` passes.
+
 ## Known limits
+
+- Not tested yet: the fresh-boot path (below), `/resume` after a disconnect (the bench client always
+  quits and relaunches; Moonlight resumes), a real failed logon (the lockout was tested by setting
+  the flag), the 60 s no-stream relock, and Steam Big Picture itself (the tests used mpv and Desktop).
 
 - **Fresh boot / signed out (untested).** After a reboot, or after the user signed out, the
   console session belongs to LogonUI. Signing in may keep that session or move to a new one. If the
